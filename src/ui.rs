@@ -6,6 +6,7 @@ use crate::imgs::Images;
 use crate::miner::{self, Cmd};
 use crate::rules::Snooze;
 use crate::state::*;
+use crate::stats;
 use crate::store::{self, Settings};
 use chrono::{DateTime, Utc};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, Margin, RichText, Stroke, TextStyle, UiBuilder};
@@ -28,6 +29,8 @@ pub enum UpFilter {
     Priority,
     Auto,
     Expiring,
+    /// Campaigns that need a linked account, plus anything set aside (not in the queue at all).
+    Blocked,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -76,12 +79,28 @@ pub enum GameSort {
     Active,
 }
 
+/// History tab: whose claims to list.
+#[derive(PartialEq, Clone, Copy)]
+pub enum HistSrc {
+    All,
+    App,
+    Twitch,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 pub enum DateRange {
     All,
     Days30,
     Days90,
     Year,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct GameFlags {
+    pub campaign: bool,
+    pub unlinked: bool,
+    pub blocked: bool,
+    pub partial: bool,
 }
 
 pub struct App {
@@ -105,12 +124,30 @@ pub struct App {
     pub(crate) games_q: String,
     pub(crate) games_status: StatusFilter,
     pub(crate) games_sort: GameSort,
+    /// Extra Games filters, combined with AND: has an active campaign, account not linked, set aside, partly claimed.
+    pub(crate) games_flags: GameFlags,
+    /// Settings > Reset cache is waiting for a second click.
+    pub(crate) confirm_reset: bool,
+    pub(crate) games_hide_done: bool,
+    /// Hour (local) for the custom "Pause until" entry.
+    pub(crate) pause_hour: u8,
+    /// Copy log / Copy diagnostics hide the account name, tokens and webhook addresses.
+    pub(crate) redact_copy: bool,
+    /// Games ticked for bulk actions.
+    pub(crate) games_picked: Vec<String>,
     /// Game whose campaign timeline drawer is open.
     pub(crate) detail: Option<String>,
     pub(crate) inv_q: String,
     pub(crate) inv_game: String,
     pub(crate) inv_range: DateRange,
     pub(crate) inv_group: bool,
+    /// Inventory: only rewards that are new since the last sync.
+    pub(crate) inv_new_only: bool,
+    pub(crate) hist_src: HistSrc,
+    /// Text box for the channel to block in Settings.
+    pub(crate) block_input: String,
+    /// What the previous run did, read from the data folder at start.
+    pub(crate) last_session: String,
     pub(crate) note: String,
     pub(crate) compact: bool,
     restore_size: Option<egui::Vec2>,
@@ -129,16 +166,6 @@ fn arg_value(name: &str) -> Option<String> {
     None
 }
 
-pub const PURPLE: Color32 = Color32::from_rgb(145, 70, 255);
-pub const PURPLE_SOFT: Color32 = Color32::from_rgb(177, 140, 255);
-pub const GREEN: Color32 = Color32::from_rgb(70, 200, 110);
-pub const AMBER: Color32 = Color32::from_rgb(230, 170, 50);
-pub const RED: Color32 = Color32::from_rgb(240, 100, 100);
-pub const TEXT: Color32 = Color32::from_gray(232);
-pub const DIM: Color32 = Color32::from_gray(140);
-const BG: Color32 = Color32::from_rgb(14, 14, 16);
-const CARD: Color32 = Color32::from_rgb(24, 24, 28);
-pub const CARD_LINE: Color32 = Color32::from_rgb(42, 42, 50);
 /// Widest the content gets; a maximized window keeps a readable column, wide enough for two card columns.
 const COLUMN: f32 = 1280.0;
 /// Content width from which cards go two per row.
@@ -146,30 +173,37 @@ const TWO_AT: f32 = 860.0;
 const SIDEBAR: f32 = 176.0;
 /// Below this width the sidebar folds into a tab row.
 const WIDE_AT: f32 = 640.0;
-const SIDE_BG: Color32 = Color32::from_rgb(18, 18, 22);
 const COMPACT_SIZE: egui::Vec2 = egui::vec2(340.0, 176.0);
 const NORMAL_MIN: egui::Vec2 = egui::vec2(360.0, 420.0);
+
+/// Paints egui's own widgets in the current palette. Call after `theme::set_theme`.
+pub fn apply_theme(ctx: &egui::Context) {
+    let p = pal();
+    ctx.set_theme(if p.light { egui::Theme::Light } else { egui::Theme::Dark });
+    ctx.all_styles_mut(|style| {
+        style.visuals.selection.bg_fill = p.accent;
+        style.visuals.panel_fill = p.bg;
+        style.visuals.window_fill = p.bg;
+        style.visuals.override_text_color = Some(p.text);
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+        style.visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+        style.visuals.widgets.active.corner_radius = CornerRadius::same(6);
+        style.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(15.5));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(13.0));
+        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(15.0));
+    });
+}
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let settings: Settings = store::load("settings.json").unwrap_or_default();
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        cc.egui_ctx.all_styles_mut(|style| {
-            style.visuals.selection.bg_fill = PURPLE;
-            style.visuals.panel_fill = BG;
-            style.visuals.window_fill = BG;
-            style.visuals.override_text_color = Some(TEXT);
-            style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-            style.spacing.button_padding = egui::vec2(12.0, 6.0);
-            style.visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-            style.visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-            style.visuals.widgets.active.corner_radius = CornerRadius::same(6);
-            style.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
-            style.text_styles.insert(TextStyle::Body, FontId::proportional(15.5));
-            style.text_styles.insert(TextStyle::Button, FontId::proportional(15.0));
-            style.text_styles.insert(TextStyle::Small, FontId::proportional(13.0));
-            style.text_styles.insert(TextStyle::Monospace, FontId::monospace(15.0));
-        });
+        crate::theme::set_theme(settings.theme);
+        crate::theme::set_scale(settings.image_scale);
+        apply_theme(&cc.egui_ctx);
         let wordmark = crate::brand::wordmark_fonts(&cc.egui_ctx);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let tx = miner::spawn(shared.clone(), cc.egui_ctx.clone(), settings.clone());
@@ -203,11 +237,21 @@ impl App {
             games_q: String::new(),
             games_status: StatusFilter::All,
             games_sort: GameSort::Queue,
+            games_flags: GameFlags::default(),
+            confirm_reset: false,
+            games_hide_done: false,
+            pause_hour: 22,
+            redact_copy: true,
+            games_picked: Vec::new(),
             detail: None,
             inv_q: String::new(),
             inv_game: String::new(),
             inv_range: DateRange::All,
             inv_group: true,
+            inv_new_only: false,
+            hist_src: HistSrc::All,
+            block_input: String::new(),
+            last_session: std::fs::read_to_string(crate::store::dir().join("last_session.txt")).unwrap_or_default().trim().to_string(),
             note: String::new(),
             compact: false,
             restore_size: None,
@@ -237,6 +281,16 @@ impl App {
         self.save_settings();
     }
 
+    /// Skips a single campaign, or brings it back. The miner re-plans on the settings update.
+    pub(crate) fn toggle_skip_campaign(&mut self, id: &str, game: &str, name: &str) {
+        if self.settings.campaign_skipped(id) {
+            self.settings.skip_campaigns.retain(|k| k.id != id);
+        } else {
+            self.settings.skip_campaigns.push(store::SkippedCampaign { id: id.into(), game: game.into(), name: name.into() });
+        }
+        self.save_settings();
+    }
+
     pub(crate) fn save_settings(&self) {
         store::save("settings.json", &self.settings);
         crate::shell::set_tray_click(self.settings.tray_click);
@@ -250,6 +304,7 @@ impl App {
             return;
         }
         self.compact = on;
+        crate::theme::set_scale(if on { 1.0 } else { self.settings.image_scale });
         if on {
             self.restore_size = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(280.0, 120.0)));
@@ -294,9 +349,9 @@ pub fn ends_in(t: DateTime<Utc>) -> String {
 pub fn expiry_tint(t: DateTime<Utc>) -> Option<Color32> {
     let h = (t - Utc::now()).num_minutes();
     if h < 180 {
-        Some(RED)
+        Some(pal().red)
     } else if h < 24 * 60 {
-        Some(AMBER)
+        Some(pal().amber)
     } else {
         None
     }
@@ -339,10 +394,10 @@ pub fn mode_picker(ui: &mut egui::Ui, cur: Mode) -> Option<Mode> {
         ] {
             let on = cur == m;
             // inactive: dark fill, light text, visible border; active: solid colour, white bold text
-            let text = if on { RichText::new(label).small().strong().color(Color32::WHITE) } else { RichText::new(label).small().color(Color32::from_gray(185)) };
+            let text = if on { RichText::new(label).small().strong().color(Color32::WHITE) } else { RichText::new(label).small().color(pal().text) };
             let b = egui::Button::new(text)
-                .fill(if on { fill } else { Color32::from_gray(30) })
-                .stroke(Stroke::new(1.0, if on { fill } else { Color32::from_gray(78) }));
+                .fill(if on { fill } else { pal().card })
+                .stroke(Stroke::new(1.0, if on { fill } else { pal().dim }));
             let tip = match m {
                 Mode::Never => "Never mine this game",
                 Mode::Auto => "Mine it when nothing on your priority list is available",
@@ -359,36 +414,39 @@ pub fn mode_picker(ui: &mut egui::Ui, cur: Mode) -> Option<Mode> {
 /// A filter chip. True when clicked.
 pub fn pill(ui: &mut egui::Ui, label: impl Into<String>, on: bool) -> bool {
     let label = label.into();
-    let text = if on { RichText::new(label).small().strong().color(Color32::WHITE) } else { RichText::new(label).small().color(DIM) };
+    let text = if on { RichText::new(label).small().strong().color(Color32::WHITE) } else { RichText::new(label).small().color(pal().dim) };
     let b = egui::Button::new(text)
-        .fill(if on { PURPLE } else { Color32::TRANSPARENT })
-        .stroke(Stroke::new(1.0, if on { PURPLE } else { CARD_LINE }))
+        .fill(if on { pal().accent } else { Color32::TRANSPARENT })
+        .stroke(Stroke::new(1.0, if on { pal().accent } else { pal().line }))
         .corner_radius(CornerRadius::same(12));
     ui.add(b).clicked()
 }
 
 /// A picture of the given size, or an empty rounded placeholder while it loads.
 pub fn picture(ui: &mut egui::Ui, images: &mut Images, url: &str, size: egui::Vec2) {
+    let size = size * crate::theme::scale();
     match images.get(url) {
         Some(t) => {
             ui.add(egui::Image::new(egui::load::SizedTexture::new(t.id(), size)).corner_radius(CornerRadius::same(6)));
         }
         None => {
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(6), Color32::from_gray(34));
+            ui.painter().rect_filled(rect, CornerRadius::same(6), pal().line);
         }
     }
 }
 
+pub use crate::theme::pal;
+
 pub fn caption(ui: &mut egui::Ui, text: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(text).small().strong().color(PURPLE_SOFT));
+    ui.label(RichText::new(text).small().strong().color(pal().accent_soft));
 }
 
 pub fn card<R>(ui: &mut egui::Ui, accent: Option<Color32>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let stroke = Stroke::new(1.0, accent.unwrap_or(CARD_LINE));
+    let stroke = Stroke::new(1.0, accent.unwrap_or(pal().line));
     egui::Frame::NONE
-        .fill(CARD)
+        .fill(pal().card)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(14))
@@ -406,6 +464,38 @@ pub fn dot(ui: &mut egui::Ui, color: Color32) {
 
 pub fn right<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.with_layout(Layout::right_to_left(Align::Center), add).inner
+}
+
+/// A label that ends in "..." when it doesn't fit, with the whole text on hover.
+pub fn clipped(ui: &mut egui::Ui, text: RichText, full: &str) {
+    ui.add(egui::Label::new(text).truncate()).on_hover_text(full);
+}
+
+/// One row: a left side that gives way (clip its labels with `clipped`) and a short right side of about
+/// `right_w` px, so a long name can never push a timer or button out of the card.
+pub fn split_row(ui: &mut egui::Ui, right_w: f32, left: impl FnOnce(&mut egui::Ui), rhs: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        let w = (ui.available_width() - right_w - ui.spacing().item_spacing.x).max(40.0);
+        ui.allocate_ui(egui::vec2(w, ui.spacing().interact_size.y), |ui| ui.vertical(left));
+        right(ui, rhs);
+    });
+}
+
+/// A span of minutes for time-left text: "5h 20m" up to two days, then "9d 4h".
+pub fn span(m: i64) -> String {
+    if m >= 48 * 60 { format!("{}d {}h", m / 1440, m % 1440 / 60) } else { minutes(m) }
+}
+
+/// "Needs 2h 10m of 3d 4h left", dim when there is room, amber when tight, red when it can't be finished.
+pub fn squeeze_line(ui: &mut egui::Ui, sq: stats::Squeeze) {
+    let (color, text) = match sq.level {
+        stats::Feasibility::Done => return,
+        stats::Feasibility::Comfortable => (pal().dim, format!("Needs {} of {} left", span(sq.needed), span(sq.left))),
+        stats::Feasibility::Tight => (pal().amber, format!("Tight: needs {} of {} left", span(sq.needed), span(sq.left))),
+        stats::Feasibility::Impossible => (pal().red, format!("Can't finish: needs {}, only {} left", span(sq.needed), span(sq.left))),
+    };
+    ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap_mode(egui::TextWrapMode::Extend))
+        .on_hover_text("Watch time the unclaimed drops still need, against the time before the campaign ends. Assumes mining runs without gaps.");
 }
 
 /// `n` cards, two per row when there is room (reading order is left to right, then down).
@@ -447,7 +537,7 @@ impl eframe::App for App {
         }
         let s = self.shared.lock().unwrap().clone();
         let full = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(full, 0.0, BG);
+        ui.painter().rect_filled(full, 0.0, pal().bg);
         let signed_in = s.user.is_some();
         if self.compact && signed_in {
             let area = full.shrink(10.0);
@@ -459,8 +549,8 @@ impl eframe::App for App {
         let side_w = if wide && signed_in { SIDEBAR } else { 0.0 };
         if side_w > 0.0 {
             let rect = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + side_w, full.bottom()));
-            ui.painter().rect_filled(rect, 0.0, SIDE_BG);
-            ui.painter().vline(rect.right(), rect.y_range(), Stroke::new(1.0, CARD_LINE));
+            ui.painter().rect_filled(rect, 0.0, pal().side);
+            ui.painter().vline(rect.right(), rect.y_range(), Stroke::new(1.0, pal().line));
             ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(egui::vec2(12.0, 16.0))), |ui| self.sidebar(ui, &s));
         }
         let area = egui::Rect::from_min_max(egui::pos2(full.left() + side_w, full.top()), full.max);
@@ -529,8 +619,8 @@ impl App {
         let w = ui.available_width();
         for (tab, label) in Self::nav_items(s) {
             let on = self.tab == tab;
-            let text = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label).color(DIM) };
-            let b = egui::Button::new(text).fill(if on { PURPLE } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).min_size(egui::vec2(w, 34.0));
+            let text = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label).color(pal().dim) };
+            let b = egui::Button::new(text).fill(if on { pal().accent } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).min_size(egui::vec2(w, 34.0));
             if ui.add(b).clicked() {
                 self.tab = tab;
             }
@@ -541,23 +631,23 @@ impl App {
             }
             if let Some(u) = &s.user {
                 let status = match (&s.phase, &s.now) {
-                    (Phase::Paused, _) => (DIM, "Paused"),
-                    (_, Some(_)) => (GREEN, "Mining"),
-                    _ => (AMBER, "Idle"),
+                    (Phase::Paused, _) => (pal().dim, "Paused"),
+                    (_, Some(_)) => (pal().green, "Mining"),
+                    _ => (pal().amber, "Idle"),
                 };
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     // avatar: initial in a purple disc, status dot on its corner
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
                     let p = ui.painter();
-                    p.circle_filled(rect.center(), 19.0, Color32::from_rgb(70, 40, 130));
+                    p.circle_filled(rect.center(), 19.0, pal().accent.gamma_multiply(0.5));
                     p.text(rect.center(), egui::Align2::CENTER_CENTER, u.chars().next().unwrap_or('?').to_uppercase().to_string(), FontId::proportional(18.0), Color32::WHITE);
-                    p.circle_filled(rect.right_bottom() - egui::vec2(5.0, 5.0), 6.5, SIDE_BG);
+                    p.circle_filled(rect.right_bottom() - egui::vec2(5.0, 5.0), 6.5, pal().side);
                     p.circle_filled(rect.right_bottom() - egui::vec2(5.0, 5.0), 5.0, status.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(RichText::new(u).strong());
-                        ui.label(RichText::new(status.1).small().color(DIM));
+                        ui.label(RichText::new(status.1).small().color(pal().dim));
                     });
                 });
             }
@@ -568,25 +658,25 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in Self::nav_items(s) {
                 let on = self.tab == tab;
-                let text = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label).color(DIM) };
-                let b = egui::Button::new(text).fill(if on { PURPLE } else { Color32::TRANSPARENT }).stroke(Stroke::NONE);
+                let text = if on { RichText::new(label).strong().color(Color32::WHITE) } else { RichText::new(label).color(pal().dim) };
+                let b = egui::Button::new(text).fill(if on { pal().accent } else { Color32::TRANSPARENT }).stroke(Stroke::NONE);
                 if ui.add(b).clicked() {
                     self.tab = tab;
                 }
             }
         });
         let r = ui.available_rect_before_wrap();
-        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, CARD_LINE));
+        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, pal().line));
         ui.add_space(4.0);
     }
 
     /// Status, session telemetry and the global controls, on every tab.
     fn summary(&mut self, ui: &mut egui::Ui, s: &Shared) {
         let (color, status) = match (&s.phase, &s.now) {
-            (Phase::Paused, _) => (DIM, "Paused"),
-            (_, Some(_)) => (GREEN, "Mining"),
-            _ if s.problem.is_some() => (RED, "Error"),
-            _ => (AMBER, "Waiting"),
+            (Phase::Paused, _) => (pal().dim, "Paused"),
+            (_, Some(_)) => (pal().green, "Mining"),
+            _ if s.problem.is_some() => (pal().red, "Error"),
+            _ => (pal().amber, "Waiting"),
         };
         let paused = s.phase == Phase::Paused;
         let since = s.started;
@@ -596,22 +686,36 @@ impl App {
                 dot(ui, color);
                 ui.label(RichText::new(status).strong());
                 if let (true, Some(u)) = (paused, s.paused_until) {
-                    ui.label(RichText::new(format!("until {}", u.with_timezone(&chrono::Local).format("%-I:%M %p"))).small().color(DIM));
+                    ui.label(RichText::new(format!("until {}", u.with_timezone(&chrono::Local).format("%-I:%M %p"))).small().color(pal().dim));
                 }
                 right(ui, |ui| {
                     let label = if paused { "Resume" } else { "Pause" };
-                    let b = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(PURPLE);
+                    let b = egui::Button::new(RichText::new(label).strong().color(Color32::WHITE)).fill(pal().accent);
                     if ui.add(b).clicked() {
                         let _ = self.tx.send(Cmd::TogglePause);
                     }
                     if !paused {
                         ui.menu_button("Pause for", |ui| {
-                            for (label, sn) in [("1 hour", Snooze::Hours(1)), ("3 hours", Snooze::Hours(3)), ("Until tomorrow, 6 AM", Snooze::Tomorrow)] {
+                            for (label, sn) in [
+                                ("1 hour", Snooze::Hours(1)),
+                                ("3 hours", Snooze::Hours(3)),
+                                ("Until evening, 6 PM", Snooze::At(18)),
+                                ("Until tomorrow, 6 AM", Snooze::Tomorrow),
+                            ] {
                                 if ui.button(label).clicked() {
                                     let _ = self.tx.send(Cmd::Snooze(sn));
                                     ui.close();
                                 }
                             }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Until");
+                                ui.add(egui::DragValue::new(&mut self.pause_hour).range(0..=23).custom_formatter(|v, _| format!("{:02}:00", v as u8)));
+                                if ui.button("Pause").on_hover_text("Pauses until the next time the clock reads this hour").clicked() {
+                                    let _ = self.tx.send(Cmd::Snooze(Snooze::At(self.pause_hour)));
+                                    ui.close();
+                                }
+                            });
                         });
                     }
                     if ui.button("Sync now").on_hover_text("Re-read campaigns and pick again").clicked() {
@@ -627,7 +731,7 @@ impl App {
                 ui.spacing_mut().item_spacing = egui::vec2(18.0, 2.0);
                 // each fact is one unbreakable label, so a narrow window moves it to the next line instead of splitting it
                 let mut fact = |t: String| {
-                    ui.add(egui::Label::new(RichText::new(t).small().color(DIM)).wrap_mode(egui::TextWrapMode::Extend));
+                    ui.add(egui::Label::new(RichText::new(t).small().color(pal().dim)).wrap_mode(egui::TextWrapMode::Extend));
                 };
                 fact(format!("Up {}", uptime(since)));
                 fact(format!("Claimed {claimed} this session"));
@@ -640,7 +744,7 @@ impl App {
                 });
             });
             if !s.awaiting.is_empty() {
-                ui.label(RichText::new(format!("Waiting on Twitch to offer the claim for {}. Mining continues; the claim is retried in the background.", s.awaiting.join(", "))).small().color(AMBER));
+                ui.label(RichText::new(format!("Waiting on Twitch to offer the claim for {}. Mining continues; the claim is retried in the background.", s.awaiting.join(", "))).small().color(pal().amber));
             }
         });
     }
@@ -651,8 +755,8 @@ impl App {
         if self.dismissed.as_deref() == Some(p.as_str()) {
             return;
         }
-        card(ui, Some(AMBER), |ui| {
-            ui.label(RichText::new(p).color(TEXT));
+        card(ui, Some(pal().amber), |ui| {
+            ui.label(RichText::new(p).color(pal().text));
             ui.horizontal(|ui| {
                 if ui.button("Retry now").clicked() {
                     let _ = self.tx.send(Cmd::SyncNow);
@@ -669,9 +773,9 @@ impl App {
         let paused = s.phase == Phase::Paused;
         ui.horizontal(|ui| {
             let (color, game) = match (&s.now, paused) {
-                (_, true) => (DIM, "Paused".to_string()),
-                (Some(n), _) => (GREEN, n.game.clone()),
-                _ => (AMBER, "Waiting for a channel".to_string()),
+                (_, true) => (pal().dim, "Paused".to_string()),
+                (Some(n), _) => (pal().green, n.game.clone()),
+                _ => (pal().amber, "Waiting for a channel".to_string()),
             };
             dot(ui, color);
             // the name gets whatever width Expand leaves, and truncates instead of pushing it out
@@ -689,17 +793,17 @@ impl App {
         match &s.now {
             Some(n) if !paused => {
                 let frac = if n.required > 0 { (n.minutes as f32 / n.required as f32).clamp(0.0, 1.0) } else { 0.0 };
-                ui.add(egui::ProgressBar::new(frac).desired_height(18.0).corner_radius(CornerRadius::same(5)).fill(PURPLE).text(RichText::new(format!("{}%", (frac * 100.0) as i32)).small().strong().color(Color32::WHITE)));
-                ui.label(RichText::new(&n.reward).small().color(PURPLE_SOFT));
-                ui.label(RichText::new(format!("{} to go · {}", minutes((n.required - n.minutes).max(0)), n.channel)).small().color(DIM));
+                ui.add(egui::ProgressBar::new(frac).desired_height(18.0).corner_radius(CornerRadius::same(5)).fill(pal().accent).text(RichText::new(format!("{}%", (frac * 100.0) as i32)).small().strong().color(Color32::WHITE)));
+                ui.label(RichText::new(&n.reward).small().color(pal().accent_soft));
+                ui.label(RichText::new(format!("{} to go · {}", minutes((n.required - n.minutes).max(0)), n.channel)).small().color(pal().dim));
             }
             _ => {
-                ui.label(RichText::new(&s.message).small().color(DIM));
+                ui.label(RichText::new(&s.message).small().color(pal().dim));
             }
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 6.0);
-            let b = egui::Button::new(RichText::new(if paused { "Resume" } else { "Pause" }).strong().color(Color32::WHITE)).fill(PURPLE);
+            let b = egui::Button::new(RichText::new(if paused { "Resume" } else { "Pause" }).strong().color(Color32::WHITE)).fill(pal().accent);
             if ui.add(b).clicked() {
                 let _ = self.tx.send(Cmd::TogglePause);
             }
@@ -707,7 +811,7 @@ impl App {
                 let _ = self.tx.send(Cmd::SyncNow);
             }
             if let Some(t) = s.synced {
-                ui.add(egui::Label::new(RichText::new(format!("Synced {}", ago(t))).small().color(DIM)).wrap_mode(egui::TextWrapMode::Extend));
+                ui.add(egui::Label::new(RichText::new(format!("Synced {}", ago(t))).small().color(pal().dim)).wrap_mode(egui::TextWrapMode::Extend));
             }
         });
     }
@@ -720,9 +824,17 @@ impl App {
         let mut details: Option<String> = None;
         let mut mine_now: Option<String> = None;
         let mut top: Option<String> = None;
+        let mut skip: Option<(String, String, String)> = None;
+        let mut restore: Option<String> = None;
+        let mut block_channel: Option<String> = None;
+        let this_run = if s.session.claimed > 0 || s.session.watch_secs > 0 {
+            Some(format!("This run: {}", stats::session_summary(s.session.claimed, s.session.watch_secs, s.session.set_aside, self.settings.skip_campaigns.len())))
+        } else {
+            None
+        };
         match &s.now {
             Some(n) => {
-                card(ui, Some(PURPLE), |ui| {
+                card(ui, Some(pal().accent), |ui| {
                     let url = format!("https://twitch.tv/{}", n.channel);
                     // buttons sit top-right when the card is wide, on their own row below the title when it is not
                     let stacked = ui.available_width() < 470.0;
@@ -751,8 +863,8 @@ impl App {
                         }
                     };
                     ui.horizontal(|ui| {
-                        dot(ui, GREEN);
-                        ui.label(RichText::new("MINING NOW").small().strong().color(GREEN));
+                        dot(ui, pal().green);
+                        ui.label(RichText::new("MINING NOW").small().strong().color(pal().green));
                         if !stacked {
                             right(ui, |ui| actions(ui, true));
                         }
@@ -763,8 +875,8 @@ impl App {
                     ui.horizontal(|ui| {
                         picture(ui, &mut self.images, &n.art, egui::vec2(66.0, 88.0));
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&n.game).size(22.0).strong());
-                            ui.label(RichText::new(&n.campaign).color(DIM));
+                            clipped(ui, RichText::new(&n.game).size(22.0).strong(), &n.game);
+                            clipped(ui, RichText::new(&n.campaign).color(pal().dim), &n.campaign);
                             let mut line = format!("on twitch.tv/{}", n.channel);
                             if n.drop_total > 0 {
                                 line = format!("Drop {} of {} · {line}", n.drop_no.max(1), n.drop_total);
@@ -772,16 +884,16 @@ impl App {
                             if let Some(e) = n.campaign_ends {
                                 line = format!("{line} · campaign {}", ends_in(e));
                             }
-                            ui.label(RichText::new(line).small().color(DIM));
+                            clipped(ui, RichText::new(&line).small().color(pal().dim), &line);
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if !n.reward_img.is_empty() {
                                     picture(ui, &mut self.images, &n.reward_img, egui::vec2(40.0, 40.0));
                                 }
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(&n.reward).size(16.0).color(PURPLE_SOFT));
+                                    clipped(ui, RichText::new(&n.reward).size(16.0).color(pal().accent_soft), &n.reward);
                                     if n.drop_name != n.reward && !n.drop_name.is_empty() {
-                                        ui.label(RichText::new(&n.drop_name).small().color(DIM));
+                                        clipped(ui, RichText::new(&n.drop_name).small().color(pal().dim), &n.drop_name);
                                     }
                                 });
                             });
@@ -793,19 +905,42 @@ impl App {
                         egui::ProgressBar::new(frac)
                             .desired_height(22.0)
                             .corner_radius(CornerRadius::same(6))
-                            .fill(PURPLE)
+                            .fill(pal().accent)
                             .text(RichText::new(format!("{}%", (frac * 100.0) as i32)).strong().color(Color32::WHITE)),
                     );
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{} of {}", minutes(n.minutes), minutes(n.required))).color(DIM));
-                        right(ui, |ui| ui.label(RichText::new(format!("{} to go", minutes((n.required - n.minutes).max(0)))).color(TEXT)));
+                        ui.label(RichText::new(format!("{} of {}", minutes(n.minutes), minutes(n.required))).color(pal().dim));
+                        right(ui, |ui| ui.label(RichText::new(format!("{} to go", minutes((n.required - n.minutes).max(0)))).color(pal().text)));
                     });
+                    // channel health: how busy the stream is, how long it has been up, and why we last moved
+                    let mut health: Vec<String> = Vec::new();
+                    if n.viewers > 0 {
+                        health.push(format!("{} viewers", n.viewers));
+                    }
+                    if let Some(t) = n.since {
+                        let m = (Utc::now() - t).num_minutes().max(0);
+                        health.push(format!("live for {}", minutes(m)));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if !health.is_empty() {
+                            ui.label(RichText::new(health.join(" · ")).small().color(pal().dim));
+                        }
+                        if ui.small_button("Block channel").on_hover_text("Never watch this channel again (undo in Settings). The miner moves to another one.").clicked() {
+                            block_channel = Some(n.channel.clone());
+                        }
+                    });
+                    if !n.switch_note.is_empty() {
+                        clipped(ui, RichText::new(format!("Last switch: {}", n.switch_note)).small().color(pal().dim), &n.switch_note);
+                    }
+                    if let Some(t) = &this_run {
+                        ui.label(RichText::new(t).small().color(pal().dim));
+                    }
                 });
             }
             None => {
                 let (color, title) = match s.phase {
-                    Phase::Paused => (DIM, "Paused"),
-                    _ => (AMBER, "Not mining yet"),
+                    Phase::Paused => (pal().dim, "Paused"),
+                    _ => (pal().amber, "Not mining yet"),
                 };
                 card(ui, None, |ui| {
                     ui.horizontal(|ui| {
@@ -813,12 +948,29 @@ impl App {
                         ui.label(RichText::new(title).size(17.0).strong());
                     });
                     if !s.message.is_empty() {
-                        ui.label(RichText::new(&s.message).color(DIM));
+                        ui.label(RichText::new(&s.message).color(pal().dim));
+                    }
+                    if let Some(t) = &this_run {
+                        ui.label(RichText::new(t).small().color(pal().dim));
+                    } else if !self.last_session.is_empty() {
+                        ui.label(RichText::new(format!("Last run: {}", self.last_session)).small().color(pal().dim));
                     }
                 });
             }
         }
-        if !s.queue.is_empty() {
+        // what the account can't earn yet: unlinked campaigns the planner never queues, plus anything set aside
+        let now = Utc::now();
+        let needs_link: Vec<&CampaignInfo> = s
+            .campaigns
+            .iter()
+            .filter(|c| c.linked == Some(false) && c.ends > now)
+            .filter(|c| !s.skipped.iter().any(|k| k.game.eq_ignore_ascii_case(&c.game) && k.campaign == c.name))
+            .collect();
+        let blocked_n = needs_link.len() + s.skipped.len() + self.settings.skip_campaigns.len();
+        if blocked_n == 0 && self.up_filter == UpFilter::Blocked {
+            self.up_filter = UpFilter::All;
+        }
+        if !s.queue.is_empty() || blocked_n > 0 {
             caption(ui, "UP NEXT");
             let count = |f: UpFilter| {
                 s.queue
@@ -829,79 +981,123 @@ impl App {
                         UpFilter::Expiring => expiry_tint(q.ends).is_some(),
                         UpFilter::Priority => mode_in(&self.settings, &q.game) == Mode::Priority,
                         UpFilter::Auto => mode_in(&self.settings, &q.game) == Mode::Auto,
+                        UpFilter::Blocked => false,
                     })
                     .count()
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-                for (f, label) in [(UpFilter::All, "All"), (UpFilter::Expiring, "Expiring soon"), (UpFilter::Priority, "Priority first"), (UpFilter::Auto, "Auto")] {
-                    if pill(ui, format!("{label}  {}", count(f)), self.up_filter == f) {
-                        self.up_filter = f;
+                if !s.queue.is_empty() {
+                    for (f, label) in [(UpFilter::All, "All"), (UpFilter::Expiring, "Expiring soon"), (UpFilter::Priority, "Priority first"), (UpFilter::Auto, "Auto")] {
+                        if pill(ui, format!("{label}  {}", count(f)), self.up_filter == f) {
+                            self.up_filter = f;
+                        }
                     }
+                }
+                if blocked_n > 0 && pill(ui, format!("Unlinked / Blocked  {blocked_n}"), self.up_filter == UpFilter::Blocked) {
+                    self.up_filter = UpFilter::Blocked;
                 }
             });
             ui.add_space(2.0);
-            let mut items: Vec<(&QueueItem, Mode)> = s
-                .queue
-                .iter()
-                .filter(|q| !s.now.as_ref().is_some_and(|n| n.game == q.game && n.campaign == q.campaign))
-                .map(|q| (q, mode_in(&self.settings, &q.game)))
-                .filter(|(_, m)| match self.up_filter {
-                    UpFilter::Priority => *m == Mode::Priority,
-                    UpFilter::Auto => *m == Mode::Auto,
-                    _ => true,
-                })
-                .collect();
-            match self.up_filter {
-                UpFilter::Expiring => items.sort_by_key(|(q, _)| q.ends),
-                UpFilter::Priority => items.sort_by_key(|(_, m)| *m != Mode::Priority), // stable: planner order inside
-                _ => {}
-            }
-            let images = &mut self.images;
-            grid(ui, two, items.len(), |ui, i| {
-                let (q, cur) = items[i];
-                let tint = expiry_tint(q.ends);
-                card(ui, tint, |ui| {
-                    ui.horizontal(|ui| {
-                        picture(ui, images, &q.art, egui::vec2(42.0, 56.0));
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&q.game).strong());
-                                right(ui, |ui| {
+            if self.up_filter == UpFilter::Blocked {
+                ui.label(RichText::new("These can't be mined until the account is linked or the block runs out. Set-aside items come back by themselves; skipped campaigns stay off until you restore them.").small().color(pal().dim));
+                for k in &self.settings.skip_campaigns {
+                    card(ui, None, |ui| {
+                        split_row(ui, 70.0, |ui| {
+                            clipped(ui, RichText::new(&k.game).strong(), &k.game);
+                            clipped(ui, RichText::new(&k.name).small().color(pal().dim), &k.name);
+                            ui.label(RichText::new("Skipped by you").small().color(pal().dim));
+                        }, |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Restore").small())).clicked() {
+                                restore = Some(k.id.clone());
+                            }
+                        });
+                    });
+                }
+                grid(ui, two, needs_link.len(), |ui, i| {
+                    let c = needs_link[i];
+                    let tint = expiry_tint(c.ends);
+                    card(ui, tint, |ui| {
+                        split_row(ui, 92.0, |ui| clipped(ui, RichText::new(&c.game).strong(), &c.game), |ui| {
+                            ui.label(RichText::new(ends_in(c.ends)).small().strong().color(tint.unwrap_or(pal().dim)));
+                        });
+                        clipped(ui, RichText::new(&c.name).small().color(pal().dim), &c.name);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Account not linked").small().color(pal().amber));
+                            let url = if c.link_url.is_empty() { stats::FALLBACK_LINK } else { c.link_url.as_str() };
+                            let b = egui::Button::new(RichText::new("Link account").small().strong().color(Color32::BLACK)).fill(pal().amber);
+                            if ui.add(b).on_hover_text("Opens Twitch so you can connect this game's account").clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                            }
+                        });
+                    });
+                });
+            } else if !s.queue.is_empty() {
+                let mut items: Vec<(&QueueItem, Mode)> = s
+                    .queue
+                    .iter()
+                    .filter(|q| !s.now.as_ref().is_some_and(|n| n.game == q.game && n.campaign == q.campaign))
+                    .map(|q| (q, mode_in(&self.settings, &q.game)))
+                    .filter(|(_, m)| match self.up_filter {
+                        UpFilter::Priority => *m == Mode::Priority,
+                        UpFilter::Auto => *m == Mode::Auto,
+                        _ => true,
+                    })
+                    .collect();
+                match self.up_filter {
+                    UpFilter::Expiring => items.sort_by_key(|(q, _)| q.ends),
+                    UpFilter::Priority => items.sort_by_key(|(_, m)| *m != Mode::Priority), // stable: planner order inside
+                    _ => {}
+                }
+                let images = &mut self.images;
+                grid(ui, two, items.len(), |ui, i| {
+                    let (q, cur) = items[i];
+                    let tint = expiry_tint(q.ends);
+                    card(ui, tint, |ui| {
+                        ui.horizontal(|ui| {
+                            picture(ui, images, &q.art, egui::vec2(42.0, 56.0));
+                            ui.vertical(|ui| {
+                                split_row(ui, 92.0, |ui| clipped(ui, RichText::new(&q.game).strong(), &q.game), |ui| {
                                     if q.waiting {
-                                        ui.label(RichText::new("no one live").small().color(AMBER));
+                                        ui.label(RichText::new("no one live").small().color(pal().amber));
                                     } else {
-                                        ui.label(RichText::new(ends_in(q.ends)).small().strong().color(tint.unwrap_or(DIM)));
+                                        ui.label(RichText::new(ends_in(q.ends)).small().strong().color(tint.unwrap_or(pal().dim)));
                                     }
                                 });
-                            });
-                            ui.label(RichText::new(&q.campaign).small().color(DIM));
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(m) = mode_picker(ui, cur) {
-                                    set = Some((q.game.clone(), m));
+                                clipped(ui, RichText::new(&q.campaign).small().color(pal().dim), &q.campaign);
+                                if let Some(sq) = s.campaigns.iter().find(|c| c.id == q.id).and_then(|c| stats::squeeze_of(c, now)) {
+                                    squeeze_line(ui, sq);
                                 }
-                                ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-                                let rank = self.settings.priority.iter().position(|g| g.eq_ignore_ascii_case(&q.game));
-                                if let Some(r) = rank {
-                                    ui.label(RichText::new(format!("#{}", r + 1)).small().strong().color(AMBER));
-                                }
-                                if rank != Some(0) && ui.add(egui::Button::new(RichText::new("Make #1").small())).on_hover_text("Put this game at the top of your priority list").clicked() {
-                                    top = Some(q.game.clone());
-                                }
-                                if ui.add(egui::Button::new(RichText::new("Details").small())).clicked() {
-                                    details = Some(q.game.clone());
-                                }
-                                let b = egui::Button::new(RichText::new("Mine now").small().strong().color(Color32::WHITE)).fill(PURPLE);
-                                if ui.add(b).on_hover_text("Switch to this game right away and stay on it until its drops are done").clicked() {
-                                    mine_now = Some(q.id.clone());
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if let Some(m) = mode_picker(ui, cur) {
+                                        set = Some((q.game.clone(), m));
+                                    }
+                                    ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                                    let rank = self.settings.priority.iter().position(|g| g.eq_ignore_ascii_case(&q.game));
+                                    if let Some(r) = rank {
+                                        ui.label(RichText::new(format!("#{}", r + 1)).small().strong().color(pal().amber));
+                                    }
+                                    if rank != Some(0) && ui.add(egui::Button::new(RichText::new("Make #1").small())).on_hover_text("Put this game at the top of your priority list").clicked() {
+                                        top = Some(q.game.clone());
+                                    }
+                                    if ui.add(egui::Button::new(RichText::new("Details").small())).clicked() {
+                                        details = Some(q.game.clone());
+                                    }
+                                    if ui.add(egui::Button::new(RichText::new("Skip").small())).on_hover_text("Ignore just this campaign; the rest of the game keeps mining. Undo from Unlinked / Blocked.").clicked() {
+                                        skip = Some((q.id.clone(), q.game.clone(), q.campaign.clone()));
+                                    }
+                                    let b = egui::Button::new(RichText::new("Mine now").small().strong().color(Color32::WHITE)).fill(pal().accent);
+                                    if ui.add(b).on_hover_text("Switch to this game right away and stay on it until its drops are done").clicked() {
+                                        mine_now = Some(q.id.clone());
+                                    }
+                                });
                             });
                         });
                     });
                 });
-            });
-            if items.is_empty() {
-                ui.label(RichText::new("Nothing in the queue matches this filter.").small().color(DIM));
+                if items.is_empty() {
+                    ui.label(RichText::new("Nothing in the queue matches this filter.").small().color(pal().dim));
+                }
             }
         }
         if !s.skipped.is_empty() {
@@ -909,10 +1105,13 @@ impl App {
             grid(ui, two, s.skipped.len(), |ui, i| {
                 let k = &s.skipped[i];
                 card(ui, None, |ui| {
-                    ui.label(RichText::new(&k.game).strong());
-                    ui.label(RichText::new(&k.reason).small().color(DIM));
+                    clipped(ui, RichText::new(&k.game).strong(), &k.game);
+                    if !k.campaign.is_empty() {
+                        clipped(ui, RichText::new(&k.campaign).small().color(pal().dim), &k.campaign);
+                    }
+                    ui.label(RichText::new(&k.reason).small().color(pal().dim));
                     if !k.link_url.is_empty() {
-                        let b = egui::Button::new(RichText::new("Link account").small().strong().color(Color32::BLACK)).fill(AMBER);
+                        let b = egui::Button::new(RichText::new("Link account").small().strong().color(Color32::BLACK)).fill(pal().amber);
                         if ui.add(b).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(&k.link_url));
                         }
@@ -922,6 +1121,19 @@ impl App {
         }
         if let Some(g) = top {
             self.make_top(&g);
+        }
+        if let Some((id, game, name)) = skip {
+            self.toggle_skip_campaign(&id, &game, &name);
+        }
+        if let Some(id) = restore {
+            self.settings.skip_campaigns.retain(|k| k.id != id);
+            self.save_settings();
+        }
+        if let Some(login) = block_channel {
+            if !self.settings.blocked_channels.iter().any(|b| b.eq_ignore_ascii_case(&login)) {
+                self.settings.blocked_channels.push(login.to_lowercase());
+                self.save_settings();
+            }
         }
         if let Some(id) = mine_now {
             let _ = self.tx.send(Cmd::MineNow(id));
@@ -939,14 +1151,14 @@ impl App {
         card(ui, None, |ui| match &s.login {
             LoginUi::None | LoginUi::Failed(_) => {
                 ui.label(RichText::new("Welcome").heading());
-                ui.label(RichText::new("Log in with Twitch to start mining drops. You get a short code to enter on twitch.tv, so no password goes into this app.").color(DIM));
+                ui.label(RichText::new("Log in with Twitch to start mining drops. You get a short code to enter on twitch.tv, so no password goes into this app.").color(pal().dim));
                 if let LoginUi::Failed(m) = &s.login {
-                    ui.colored_label(RED, m);
+                    ui.colored_label(pal().red, m);
                 } else if !s.message.is_empty() {
-                    ui.label(RichText::new(&s.message).color(DIM));
+                    ui.label(RichText::new(&s.message).color(pal().dim));
                 }
                 ui.add_space(4.0);
-                let b = egui::Button::new(RichText::new("Log in with Twitch").size(17.0).strong().color(Color32::WHITE)).fill(PURPLE).min_size(egui::vec2(220.0, 40.0));
+                let b = egui::Button::new(RichText::new("Log in with Twitch").size(17.0).strong().color(Color32::WHITE)).fill(pal().accent).min_size(egui::vec2(220.0, 40.0));
                 if ui.add(b).clicked() {
                     let _ = self.tx.send(Cmd::Login);
                 }
@@ -958,7 +1170,7 @@ impl App {
                 });
             }
             LoginUi::Code { code, url, expires } => {
-                ui.label(RichText::new("STEP 1").small().strong().color(PURPLE_SOFT));
+                ui.label(RichText::new("STEP 1").small().strong().color(pal().accent_soft));
                 ui.horizontal(|ui| {
                     if ui.link(url).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -968,9 +1180,9 @@ impl App {
                     }
                 });
                 ui.add_space(6.0);
-                ui.label(RichText::new("STEP 2").small().strong().color(PURPLE_SOFT));
+                ui.label(RichText::new("STEP 2").small().strong().color(pal().accent_soft));
                 ui.label("Enter this code, then press Authorize:");
-                ui.label(RichText::new(code).size(44.0).strong().monospace().color(PURPLE_SOFT));
+                ui.label(RichText::new(code).size(44.0).strong().monospace().color(pal().accent_soft));
                 ui.horizontal(|ui| {
                     if ui.button("Copy code").clicked() {
                         ui.ctx().copy_text(code.clone());
@@ -982,7 +1194,7 @@ impl App {
                 let left = (*expires - Utc::now()).num_minutes().max(0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(format!("Waiting for you. The code works for {left} more min.")).color(DIM));
+                    ui.label(RichText::new(format!("Waiting for you. The code works for {left} more min.")).color(pal().dim));
                 });
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(30));
             }
