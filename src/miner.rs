@@ -37,6 +37,8 @@ pub enum Cmd {
     Backfill,
     /// Ask the update address for the latest release now.
     CheckUpdate,
+    /// Download the newer build and put it in place of the exe (takes effect after a restart).
+    InstallUpdate,
     /// Forget the saved campaign catalogue and link answers, then sync.
     ResetCache,
     Settings(Settings),
@@ -112,6 +114,8 @@ pub struct Miner {
     /// Campaigns already announced on the webhook as ending soon.
     hooked: HashSet<String>,
     last_update_check: Option<Instant>,
+    found_update: Option<UpdateInfo>,
+    installed_version: Option<String>,
     quit: bool,
     catalog: Catalog,
     watcher: Watcher,
@@ -151,6 +155,8 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Context, settings: S
                 forced: None,
                 hooked: HashSet::new(),
                 last_update_check: None,
+                found_update: None,
+                installed_version: None,
                 quit: false,
                 catalog: Catalog::default(),
                 watcher: Watcher::default(),
@@ -252,6 +258,7 @@ impl Miner {
             Cmd::MineNow(_) => "MineNow".into(),
             Cmd::Backfill => "Backfill".into(),
             Cmd::CheckUpdate => "CheckUpdate".into(),
+            Cmd::InstallUpdate => "InstallUpdate".into(),
             Cmd::Login => "Login".into(),
             Cmd::CancelLogin => "CancelLogin".into(),
             Cmd::Logout => "Logout".into(),
@@ -289,6 +296,7 @@ impl Miner {
             Cmd::MineNow(id) => self.mine_now(id),
             Cmd::Backfill => self.backfill(),
             Cmd::CheckUpdate => self.check_update(),
+            Cmd::InstallUpdate => self.install_update(),
             Cmd::ResetCache => {
                 store::remove("catalog.json");
                 self.catalog = Catalog::default();
@@ -1113,7 +1121,10 @@ impl Miner {
 
     fn check_update(&mut self) {
         self.last_update_check = Some(Instant::now());
-        let url = self.settings.update_url.trim().to_string();
+        let url = match self.settings.update_url.trim() {
+            "" => crate::consts::UPDATE_URL.to_string(),
+            u => u.to_string(),
+        };
         let note: String;
         let mut found = None;
         if !url.starts_with("http") {
@@ -1121,10 +1132,10 @@ impl Miner {
         } else {
             let headers = crate::http::hdr(&[("User-Agent", "dropdesk"), ("Accept", "application/json")]);
             match self.http.get(&url, &headers) {
-                Ok(r) if r.status == 200 => match serde_json::from_str::<Value>(&r.body).ok().as_ref().and_then(rules::parse_release) {
-                    Some((tag, page, notes)) if rules::newer_version(env!("CARGO_PKG_VERSION"), &tag) => {
+                Ok(r) if r.status == 200 => match serde_json::from_str::<Value>(&r.body).ok().as_ref().and_then(|v| rules::parse_release(v).map(|p| (p, rules::release_asset(v, crate::consts::UPDATE_ASSET)))) {
+                    Some(((tag, page, notes), asset)) if rules::newer_version(env!("CARGO_PKG_VERSION"), &tag) => {
                         note = format!("Version {tag} is available");
-                        found = Some(UpdateInfo { version: tag, url: page, notes });
+                        found = Some(UpdateInfo { version: tag, url: page, notes, asset });
                     }
                     Some(_) => note = "You're on the latest version".into(),
                     None => note = "No release published yet".into(),
@@ -1135,10 +1146,71 @@ impl Miner {
             }
         }
         self.log(Level::Info, format!("Update check: {note}"));
+        let again = found.as_ref().is_some_and(|f| self.installed_version.as_deref() == Some(f.version.as_str()));
+        self.found_update = found.clone();
         self.ui(|s| {
             s.update = found;
             s.update_note = note;
         });
+        if !again && self.settings.auto_update && self.found_update.as_ref().is_some_and(|f| f.asset.is_some()) {
+            self.install_update();
+        }
+    }
+
+    fn update_stage(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.ui(|s| s.update_stage = text);
+    }
+
+    /// Downloads the newer exe, checks its SHA-256, then swaps it in for the running one (Windows allows
+    /// renaming a running exe). The new version runs after the next start; nothing is restarted here.
+    fn install_update(&mut self) {
+        let Some(info) = self.found_update.clone() else { return };
+        if self.installed_version.as_deref() == Some(info.version.as_str()) {
+            return;
+        }
+        let Some(asset) = info.asset else {
+            self.update_stage("This release has no downloadable exe, use Release notes");
+            return;
+        };
+        self.update_stage(format!("Downloading {}...", info.version));
+        self.log(Level::Info, format!("Downloading update {}", info.version));
+        match self.swap_in(&asset) {
+            Ok(()) => {
+                self.installed_version = Some(info.version.clone());
+                self.log(Level::Info, format!("Update {} installed, takes effect on restart", info.version));
+                self.update_stage(format!("{} installed. Restart to use it.", info.version));
+                self.ui(|s| s.update_ready = true);
+            }
+            Err(e) => {
+                self.log(Level::Warn, format!("Update failed: {e}"));
+                self.update_stage(format!("Update failed: {e}"));
+            }
+        }
+    }
+
+    fn swap_in(&self, asset: &rules::Asset) -> Result<(), String> {
+        let bytes = self.http.download(&asset.url, 64 * 1024 * 1024)?;
+        if crate::sha256::hex(&bytes) != asset.sha256 {
+            return Err("the download doesn't match its checksum".into());
+        }
+        if bytes.len() < 1_000_000 || !bytes.starts_with(b"MZ") {
+            return Err("the download isn't a Windows program".into());
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dir = exe.parent().ok_or("no exe folder")?;
+        let (new, old) = (dir.join("dropdesk.update"), dir.join("dropdesk.old"));
+        std::fs::write(&new, &bytes).map_err(|e| format!("can't write next to the exe ({e}); move DropDesk to a folder you can write to"))?;
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(&exe, &old) {
+            let _ = std::fs::remove_file(&new);
+            return Err(format!("can't replace the exe ({e})"));
+        }
+        if let Err(e) = std::fs::rename(&new, &exe) {
+            let _ = std::fs::rename(&old, &exe);
+            return Err(format!("can't put the new exe in place ({e})"));
+        }
+        Ok(())
     }
 
     fn start_target(&mut self, c: &Campaign, ch: LiveChannel, now: Time) {

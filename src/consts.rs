@@ -23,6 +23,11 @@ pub const SMARTBOX: ClientInfo = ClientInfo {
     ua: "Mozilla/5.0 (Linux; Android 7.1; Smart Box C1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
 };
 
+/// Where the update check reads the latest release from.
+pub const UPDATE_URL: &str = "https://api.github.com/repos/1Dkjd/dropdesk/releases/latest";
+/// The release file that replaces the exe.
+pub const UPDATE_ASSET: &str = "dropdesk.exe";
+
 pub const GQL_URL: &str = "https://gql.twitch.tv/gql";
 pub const DEVICE_URL: &str = "https://id.twitch.tv/oauth2/device";
 pub const TOKEN_URL: &str = "https://id.twitch.tv/oauth2/token";

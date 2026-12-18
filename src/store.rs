@@ -80,6 +80,8 @@ pub struct Settings {
     pub check_updates: bool,
     /// Where "latest release" is read from (GitHub API address).
     pub update_url: String,
+    /// Download and install a newer build by itself (it starts running after the next restart).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -103,8 +105,9 @@ impl Default for Settings {
             hotkeys: false,
             tray_click: TrayClick::Open,
             game_rules: HashMap::new(),
-            check_updates: false,
+            check_updates: true,
             update_url: String::new(),
+            auto_update: true,
         }
     }
 }

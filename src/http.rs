@@ -57,6 +57,19 @@ impl Http {
         Ok(buf)
     }
 
+    /// A larger download (an update), with a long timeout and a size cap.
+    pub fn download(&self, url: &str, cap: u64) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(300)).build();
+        let resp = agent.get(url).set("User-Agent", "dropdesk").call().map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        resp.into_reader().take(cap + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() as u64 > cap {
+            return Err("download too large".into());
+        }
+        Ok(buf)
+    }
+
     /// POST for secret URLs (webhooks): the address and body are never logged and errors are reduced to a
     /// status code, because ureq's own messages repeat the URL.
     pub fn post_quiet(&self, url: &str, body: &Value) -> Result<u16, String> {

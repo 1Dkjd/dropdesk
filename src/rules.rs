@@ -192,6 +192,45 @@ pub fn parse_release(v: &Value) -> Option<(String, String, String)> {
     Some((tag, url, notes))
 }
 
+/// The downloadable exe of a release and how to check it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub url: String,
+    pub sha256: String,
+}
+
+/// Only GitHub release downloads are ever fetched and run.
+pub fn trusted_asset_url(u: &str) -> bool {
+    u.starts_with("https://github.com/") && u.contains("/releases/download/") && !u.contains(['@', ' ', '\\'])
+}
+
+fn valid_sha256(h: &str) -> bool {
+    h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A 64-digit hex checksum written in the release notes on a line that mentions SHA256.
+fn hash_in_notes(body: &str) -> Option<String> {
+    body.lines()
+        .filter(|l| l.to_ascii_lowercase().contains("sha256"))
+        .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric()))
+        .find(|t| valid_sha256(t))
+        .map(|t| t.to_ascii_lowercase())
+}
+
+/// The release asset called `name`, with its expected SHA-256 (GitHub's own `digest` field, else the
+/// checksum in the release notes). None when the asset, a trusted address or a checksum is missing.
+pub fn release_asset(v: &Value, name: &str) -> Option<Asset> {
+    let a = v["assets"].as_array()?.iter().find(|a| a["name"].as_str() == Some(name))?;
+    let url = a["browser_download_url"].as_str().filter(|u| trusted_asset_url(u))?.to_string();
+    let sha256 = a["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| valid_sha256(h))
+        .map(|h| h.to_ascii_lowercase())
+        .or_else(|| hash_in_notes(v["body"].as_str().unwrap_or("")))?;
+    Some(Asset { url, sha256 })
+}
+
 /// Put `game` first in a priority list (adding it if missing, matching names case-insensitively).
 pub fn promote(list: &mut Vec<String>, game: &str) {
     list.retain(|g| !g.eq_ignore_ascii_case(game));
@@ -371,5 +410,23 @@ mod tests {
         assert_eq!(l, ["NEW", "c", "A", "B"]);
         promote(&mut l, "new");
         assert_eq!(l, ["new", "c", "A", "B"]);
+    }
+
+    #[test]
+    fn release_asset_needs_trusted_url_and_checksum() {
+        let h = "a".repeat(64);
+        let url = "https://github.com/o/r/releases/download/v1/dropdesk.exe";
+        let with_digest = serde_json::json!({"assets":[{"name":"dropdesk.exe","browser_download_url":url,"digest":format!("sha256:{}", h.to_uppercase())}]});
+        assert_eq!(release_asset(&with_digest, "dropdesk.exe"), Some(Asset { url: url.into(), sha256: h.clone() }));
+        assert_eq!(release_asset(&with_digest, "other.exe"), None);
+        let notes = serde_json::json!({"body":format!("Hi\nSHA256 of dropdesk.exe: `{h}`"),"assets":[{"name":"dropdesk.exe","browser_download_url":url}]});
+        assert_eq!(release_asset(&notes, "dropdesk.exe").map(|a| a.sha256), Some(h.clone()));
+        let none = serde_json::json!({"body":"no hash","assets":[{"name":"dropdesk.exe","browser_download_url":url}]});
+        assert_eq!(release_asset(&none, "dropdesk.exe"), None);
+        let evil = serde_json::json!({"assets":[{"name":"dropdesk.exe","browser_download_url":"https://evil.example/releases/download/x/dropdesk.exe","digest":format!("sha256:{h}")}]});
+        assert_eq!(release_asset(&evil, "dropdesk.exe"), None);
+        assert!(!trusted_asset_url("https://github.com.evil.com/releases/download/x"));
+        assert!(!trusted_asset_url("http://github.com/o/r/releases/download/x"));
+        assert!(!trusted_asset_url("https://github.com@evil.com/releases/download/x"));
     }
 }

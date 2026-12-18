@@ -105,6 +105,23 @@ pub fn hide_window() {
     }
 }
 
+/// Deletes the previous exe left behind by an update (a running exe can be renamed but not deleted).
+pub fn remove_old_exe() {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        let _ = std::fs::remove_file(dir.join("dropdesk.old"));
+        let _ = std::fs::remove_file(dir.join("dropdesk.update"));
+    }
+}
+
+/// Starts a fresh copy of the exe (the new version after an update) and ends this one.
+pub fn restart() {
+    if let Ok(exe) = std::env::current_exe() {
+        if Command::new(exe).arg("--restarted").spawn().is_ok() {
+            std::process::exit(0);
+        }
+    }
+}
+
 /// False when another copy is already running (that copy's window is brought forward).
 pub fn single_instance() -> bool {
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide("Local\\DropDeskMiner").as_ptr()) };

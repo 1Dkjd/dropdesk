@@ -156,6 +156,10 @@ pub struct Shared {
     pub update: Option<UpdateInfo>,
     /// Result of the last update check ("Up to date", "Couldn't reach ...").
     pub update_note: String,
+    /// Progress of an install ("Downloading...", "Installed, restart to use it", "Update failed: ...").
+    pub update_stage: String,
+    /// A new exe has been put in place; it runs after a restart.
+    pub update_ready: bool,
 }
 
 #[derive(Clone, Default)]
@@ -163,4 +167,6 @@ pub struct UpdateInfo {
     pub version: String,
     pub url: String,
     pub notes: String,
+    /// The release's exe and its checksum, when it has both.
+    pub asset: Option<crate::rules::Asset>,
 }

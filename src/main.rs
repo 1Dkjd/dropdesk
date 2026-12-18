@@ -11,6 +11,7 @@ mod imgs;
 mod miner;
 mod model;
 mod rules;
+mod sha256;
 mod shell;
 mod state;
 mod stats;
@@ -22,9 +23,17 @@ mod ui_misc;
 mod watch;
 
 fn main() -> eframe::Result {
-    if !shell::single_instance() {
-        return Ok(());
+    // after an update the old copy is still exiting: give it a moment to let go of the single-instance lock
+    let restarted = std::env::args().any(|a| a == "--restarted");
+    let mut tries = 0;
+    while !shell::single_instance() {
+        tries += 1;
+        if !restarted || tries > 25 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    shell::remove_old_exe();
     // started by Windows at logon: go straight to the tray
     let hidden = std::env::args().any(|a| a == "--minimized");
     let opts = eframe::NativeOptions {

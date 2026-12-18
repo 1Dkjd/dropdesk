@@ -170,6 +170,8 @@ impl App {
         let mut do_reset = false;
         let mut do_test = false;
         let mut do_check = false;
+        let mut do_install = false;
+        let mut do_restart = false;
         grid(ui, two, 9, |ui, i| match i {
             0 => card(ui, None, |ui| {
                 ui.label(RichText::new("Running").strong());
@@ -305,8 +307,22 @@ impl App {
                         do_check = true;
                     }
                 });
-                if let Some(u) = &s.update {
-                    ui.label(RichText::new(format!("Version {} is ready. Install it when you like; nothing restarts by itself.", u.version.trim_start_matches('v'))).small().color(GREEN));
+                changed |= ui.checkbox(&mut self.settings.auto_update, "Install updates automatically (they start running at the next restart)").changed();
+                if s.update_ready {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&s.update_stage).small().color(GREEN));
+                        if ui.button("Restart now").clicked() {
+                            do_restart = true;
+                        }
+                    });
+                } else if let Some(u) = &s.update {
+                    ui.label(RichText::new(format!("Version {} is available.", u.version.trim_start_matches('v'))).small().color(GREEN));
+                    if !s.update_stage.is_empty() {
+                        ui.label(RichText::new(&s.update_stage).small().color(DIM));
+                    }
+                    if u.asset.is_some() && ui.button("Install now").clicked() {
+                        do_install = true;
+                    }
                     if !u.notes.is_empty() {
                         ui.label(RichText::new(&u.notes).small().color(DIM));
                     }
@@ -335,6 +351,12 @@ impl App {
         }
         if do_check {
             let _ = self.tx.send(Cmd::CheckUpdate);
+        }
+        if do_install {
+            let _ = self.tx.send(Cmd::InstallUpdate);
+        }
+        if do_restart {
+            crate::shell::restart();
         }
         if do_reset {
             let _ = self.tx.send(Cmd::ResetCache);
