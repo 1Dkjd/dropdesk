@@ -28,3 +28,7 @@ Everything lives in `%APPDATA%\DropDesk`: `session.json` (login token, keep priv
 - Don't watch Twitch on the same account while it mines; Twitch then reports wrong progress.
 - Campaigns come from a public catalogue (twitch-drops-api.sunkwi.com) merged with your Inventory,
   because Twitch hides the campaign list from the TV client the login uses.
+
+## Licence
+
+MIT, see LICENSE.
