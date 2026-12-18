@@ -876,7 +876,7 @@ impl App {
                                 });
                             });
                             ui.label(RichText::new(&q.campaign).small().color(DIM));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if let Some(m) = mode_picker(ui, cur) {
                                     set = Some((q.game.clone(), m));
                                 }

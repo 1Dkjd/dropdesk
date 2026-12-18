@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match Cargo.toml
+        shell: bash
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$want" != "$have" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $have"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Checksums and release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd target/release
+          sha256sum dropdesk.exe | sed 's/ \*/  /' > SHA256SUMS.txt
+          hash=$(cut -d' ' -f1 SHA256SUMS.txt)
+          cat > notes.md <<NOTES
+          Windows 64-bit, single exe, no installer. Download \`dropdesk.exe\` and run it.
+
+          Windows may show "Windows protected your PC" because the file is not code-signed: choose More info, then Run anyway.
+          Check the download with \`Get-FileHash .\dropdesk.exe -Algorithm SHA256\`.
+
+          SHA256 of dropdesk.exe: \`$hash\`
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dropdesk.exe SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "DropDesk ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md

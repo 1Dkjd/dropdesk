@@ -223,6 +223,10 @@ impl Miner {
                 self.log(Level::Info, "Pause is over");
                 self.handle(Cmd::SetPaused(false));
             }
+            // not signed in yet: still look for an update (a new install, or a login that expired)
+            if self.gql.is_none() && self.settings.check_updates && self.last_update_check.is_none_or(|t| t.elapsed() >= UPDATE_EVERY) {
+                self.check_update();
+            }
             let wait = if self.gql.is_none() {
                 Duration::from_secs(3600)
             } else if self.paused {
