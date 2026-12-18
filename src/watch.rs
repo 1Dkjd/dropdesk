@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn payload_decodes_to_minute_watched() {
-        let ch = LiveChannel { id: 5, login: "abc".into(), game_id: Some(7), viewers: 1, broadcast_id: "99".into(), game_name: "Rust".into() };
+        let ch = LiveChannel { id: 5, login: "abc".into(), game_id: Some(7), viewers: 1, broadcast_id: "99".into(), game_name: "Rust".into(), started: None };
         let b = watch_payload(&ch, 42);
         assert!(b.len() % 4 == 0);
         assert_eq!(pct("a+b/c="), "a%2Bb%2Fc%3D");

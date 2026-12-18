@@ -54,6 +54,11 @@ pub struct NowMining {
     pub drop_no: usize,
     pub drop_total: usize,
     pub campaign_ends: Option<DateTime<Utc>>,
+    /// Viewers of the channel at the last check, and when its stream started (when Twitch said).
+    pub viewers: i64,
+    pub since: Option<DateTime<Utc>>,
+    /// Why the channel last changed ("x went offline (3:05 PM)"); empty until it does.
+    pub switch_note: String,
 }
 
 #[derive(Clone)]
@@ -71,7 +76,6 @@ pub struct QueueItem {
 #[derive(Clone)]
 pub struct SkippedItem {
     pub game: String,
-    #[allow(dead_code)]
     pub campaign: String,
     pub reason: String,
     pub link_url: String,
@@ -90,6 +94,8 @@ pub struct DropInfo {
 /// An active campaign, as shown in the Games tab and the timeline drawer.
 #[derive(Clone)]
 pub struct CampaignInfo {
+    /// Twitch's campaign id (what a per-campaign rule or "Mine now" refers to).
+    pub id: String,
     pub game: String,
     pub name: String,
     pub starts: DateTime<Utc>,
@@ -119,12 +125,27 @@ pub struct OwnedReward {
     pub game: String,
     /// Lower-cased name, (plus game) so searching doesn't allocate per row per frame.
     pub key: String,
+    /// Filled when a campaign we know of carries this reward's picture; empty otherwise.
+    pub campaign: String,
+    pub drop_id: String,
+}
+
+/// What this run has done, for the summary shown on pause.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct SessionInfo {
+    pub claimed: u32,
+    pub watch_secs: u64,
+    /// Campaigns set aside by the miner (no progress, not linked) during this run.
+    pub set_aside: u32,
 }
 
 #[derive(Clone, Default)]
 pub struct Shared {
     /// Newest first. Shared by `Arc` so the per-frame clone of `Shared` stays cheap.
     pub owned: std::sync::Arc<Vec<OwnedReward>>,
+    /// `stats::reward_key` of the rewards the latest sync that found any added.
+    pub new_rewards: std::sync::Arc<std::collections::HashSet<String>>,
+    pub session: SessionInfo,
     pub phase: Phase,
     pub user: Option<String>,
     pub login: LoginUi,

@@ -76,6 +76,8 @@ pub struct LiveChannel {
     pub viewers: i64,
     pub broadcast_id: String,
     pub game_name: String,
+    /// When the stream went live, if the answer said.
+    pub started: Option<DateTime<Utc>>,
 }
 
 pub fn game_slug(name: &str) -> String {
@@ -137,6 +139,8 @@ pub fn owned_rewards(inventory: &Value) -> Vec<crate::state::OwnedReward> {
                 count: b["totalCount"].as_u64().unwrap_or(1).max(1) as u32,
                 last: ts(&b["lastAwardedAt"]),
                 game: String::new(),
+                campaign: String::new(),
+                drop_id: String::new(),
             })
         })
         .collect();
@@ -280,6 +284,7 @@ pub fn directory_channels(resp: &Value, game: &Game) -> Vec<LiveChannel> {
             viewers: node["viewersCount"].as_i64().unwrap_or(0),
             broadcast_id: node["id"].as_str().map(String::from).or_else(|| int(&node["id"]).map(|i| i.to_string())).unwrap_or_default(),
             game_name: game.name.clone(),
+            started: None,
         });
     }
     out
@@ -300,6 +305,7 @@ pub fn stream_channel(resp: &Value) -> Option<LiveChannel> {
         viewers: stream["viewersCount"].as_i64().unwrap_or(0),
         broadcast_id: stream["id"].as_str().map(String::from).or_else(|| int(&stream["id"]).map(|i| i.to_string()))?,
         game_name: game["displayName"].as_str().or_else(|| game["name"].as_str()).unwrap_or("").to_string(),
+        started: ts(&stream["createdAt"]),
     })
 }
 
@@ -395,6 +401,7 @@ pub fn order<'a>(
         .filter(|c| if c.has_badge_or_emote() { s.mine_badges } else { c.linked != Some(false) })
         .filter(|c| !blocked(&c.id))
         .filter(|c| !s.never.iter().any(|g| g.eq_ignore_ascii_case(&c.game.name)))
+        .filter(|c| !s.campaign_skipped(&c.id))
         .collect();
     v.sort_by_key(|c| {
         let rank = rank_of(s, c, now);
@@ -507,6 +514,32 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_campaign_leaves_its_game_alone() {
+        let cs = vec![
+            parse(&raw_campaign("a1", "Alpha", "1", "2099-03-01T00:00:00Z", 60)),
+            parse(&raw_campaign("a2", "Alpha", "1", "2099-04-01T00:00:00Z", 60)),
+        ];
+        let mut s = Settings::default();
+        s.skip_campaigns.push(crate::store::SkippedCampaign { id: "a1".into(), ..Default::default() });
+        let got: Vec<&str> = order(&cs, &s, Utc::now(), &|_| false).iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(got, ["a2"]);
+        // an old settings.json without the new fields still loads
+        let old: Settings = serde_json::from_str(r#"{"priority":["X"],"refresh_minutes":7}"#).unwrap();
+        assert!(old.skip_campaigns.is_empty() && old.game_notes.is_empty() && old.refresh_minutes == 7);
+    }
+
+    #[test]
+    fn notes_are_trimmed_capped_and_removable() {
+        let mut s = Settings::default();
+        s.set_note("Tarkov", "  region locked  ");
+        assert_eq!(s.note_for("tarkov"), "region locked");
+        s.set_note("Tarkov", &"x".repeat(500));
+        assert_eq!(s.note_for("TARKOV").chars().count(), 120);
+        s.set_note("Tarkov", "   ");
+        assert_eq!(s.note_for("Tarkov"), "");
+    }
+
+    #[test]
     fn expiring_auto_game_is_boosted_but_never_is_not() {
         let cs = vec![
             parse(&raw_campaign("a", "Alpha", "1", "2099-03-01T00:00:00Z", 60)),
@@ -542,7 +575,7 @@ mod tests {
         let mut raw = raw_campaign("c1", "Rust", "263490", "2099-01-01T00:00:00Z", 60);
         raw["allow"] = json!({"isEnabled": true, "channels": [{"name": "Streamer1"}]});
         let c = parse(&raw);
-        let ch = |login: &str, game: i64| LiveChannel { id: 1, login: login.into(), game_id: Some(game), viewers: 1, broadcast_id: "b".into(), game_name: "".into() };
+        let ch = |login: &str, game: i64| LiveChannel { id: 1, login: login.into(), game_id: Some(game), viewers: 1, broadcast_id: "b".into(), game_name: "".into(), started: None };
         assert!(c.qualifies(&ch("streamer1", 263490)));
         assert!(!c.qualifies(&ch("other", 263490)));
         assert!(!c.qualifies(&ch("streamer1", 1)));

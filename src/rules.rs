@@ -36,6 +36,11 @@ pub fn pick_channel(found: Vec<LiveChannel>, pref: ChannelPref) -> Option<LiveCh
     }
 }
 
+/// True when an alert of this kind may go out: nothing sent yet, or the last one is at least `minutes` old.
+pub fn cooldown_over(since_last: Option<std::time::Duration>, minutes: u32) -> bool {
+    since_last.is_none_or(|d| d >= std::time::Duration::from_secs(minutes as u64 * 60))
+}
+
 /// Wait before looking again for a drop that is complete but that Twitch hasn't offered a claim for.
 pub fn claim_backoff(tries: u32) -> std::time::Duration {
     std::time::Duration::from_secs(match tries {
@@ -53,11 +58,22 @@ pub enum Snooze {
     Hours(u32),
     /// 6 AM the next morning, local time.
     Tomorrow,
+    /// The next time the local clock reads this hour (0-23): today if it is still ahead, otherwise tomorrow.
+    At(u8),
 }
 
 pub fn snooze_until<Tz: TimeZone>(now: DateTime<Tz>, s: Snooze) -> DateTime<Utc> {
     match s {
         Snooze::Hours(h) => (now + Duration::hours(h as i64)).with_timezone(&Utc),
+        Snooze::At(h) => {
+            let at_hour = |day: chrono::NaiveDate| {
+                let at = day.and_hms_opt(h.min(23) as u32, 0, 0).expect("valid hour");
+                now.timezone().from_local_datetime(&at).earliest().map(|t| t.with_timezone(&Utc))
+            };
+            let today = now.date_naive();
+            let ahead = at_hour(today).filter(|t| *t > now.with_timezone(&Utc));
+            ahead.or_else(|| at_hour(today + chrono::Days::new(1))).unwrap_or_else(|| (now + Duration::hours(24)).with_timezone(&Utc))
+        }
         Snooze::Tomorrow => {
             let day = now.date_naive() + chrono::Days::new(1);
             let at = day.and_hms_opt(6, 0, 0).expect("06:00 exists");
@@ -258,7 +274,7 @@ mod tests {
         }
     }
     fn live(login: &str, game: Option<i64>, viewers: i64, name: &str) -> LiveChannel {
-        LiveChannel { id: 1, login: login.into(), game_id: game, viewers, broadcast_id: "b".into(), game_name: name.into() }
+        LiveChannel { id: 1, login: login.into(), game_id: game, viewers, broadcast_id: "b".into(), game_name: name.into(), started: None }
     }
 
     #[test]
@@ -294,6 +310,10 @@ mod tests {
         assert_eq!(snooze_until(now, Snooze::Tomorrow), Utc.with_ymd_and_hms(2026, 12, 19, 6, 0, 0).unwrap());
         let early = Utc.with_ymd_and_hms(2026, 12, 18, 1, 0, 0).unwrap();
         assert_eq!(snooze_until(early, Snooze::Tomorrow), Utc.with_ymd_and_hms(2026, 12, 19, 6, 0, 0).unwrap());
+        // At(hour): later today when it is still ahead, otherwise the same hour tomorrow
+        assert_eq!(snooze_until(early, Snooze::At(18)), Utc.with_ymd_and_hms(2026, 12, 18, 18, 0, 0).unwrap());
+        assert_eq!(snooze_until(now, Snooze::At(18)), Utc.with_ymd_and_hms(2026, 12, 19, 18, 0, 0).unwrap());
+        assert_eq!(snooze_until(now, Snooze::At(21)), Utc.with_ymd_and_hms(2026, 12, 19, 21, 0, 0).unwrap()); // 21:30 now, 21:00 already passed
     }
 
     #[test]
@@ -329,6 +349,9 @@ mod tests {
             drop_no: 1,
             drop_total: 1,
             campaign_ends: Some(now + Duration::hours(90)),
+            viewers: 0,
+            since: None,
+            switch_note: String::new(),
         });
         let (k, t) = tray_status(&s, now);
         assert_eq!((k, t.as_str()), (TrayKind::Mining, "DropDesk: Tarkov · 99% · 1m left"));
@@ -352,6 +375,15 @@ mod tests {
         assert_eq!(p["content"], "hi");
         assert_eq!(p["text"], "hi");
         assert_eq!(webhook_payload(&"y".repeat(5000))["content"].as_str().unwrap().len(), 1900);
+    }
+
+    #[test]
+    fn cooldown_gates_repeat_alerts() {
+        use std::time::Duration as D;
+        assert!(cooldown_over(None, 60));
+        assert!(!cooldown_over(Some(D::from_secs(59 * 60)), 60));
+        assert!(cooldown_over(Some(D::from_secs(60 * 60)), 60));
+        assert!(cooldown_over(Some(D::from_secs(1)), 0));
     }
 
     #[test]

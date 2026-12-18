@@ -14,7 +14,7 @@ impl App {
         if s.owned.is_empty() {
             card(ui, None, |ui| {
                 ui.label(RichText::new("Nothing here yet").strong());
-                ui.label(RichText::new("Rewards you've earned on Twitch show up here after the next sync.").color(DIM));
+                ui.label(RichText::new("Rewards you've earned on Twitch show up here after the next sync.").color(pal().dim));
             });
             return;
         }
@@ -32,10 +32,14 @@ impl App {
                         ui.set_min_width(96.0);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.add(egui::Label::new(RichText::new(v).size(20.0).strong().monospace()).wrap_mode(egui::TextWrapMode::Extend));
-                        ui.add(egui::Label::new(RichText::new(l).small().color(DIM)).wrap_mode(egui::TextWrapMode::Extend));
+                        ui.add(egui::Label::new(RichText::new(l).small().color(pal().dim)).wrap_mode(egui::TextWrapMode::Extend));
                     });
                 };
-                stat(ui, s.owned.len().to_string(), "rewards");
+                stat(ui, s.owned.len().to_string(), "unique rewards");
+                stat(ui, s.owned.iter().map(|r| r.count).sum::<u32>().to_string(), "total incl. stacks");
+                if !s.new_rewards.is_empty() {
+                    stat(ui, s.new_rewards.len().to_string(), "new since last sync");
+                }
                 stat(ui, games.len().to_string(), "games known");
                 stat(ui, latest.map(|t| t.with_timezone(&chrono::Local).format("%b %-d").to_string()).unwrap_or("-".into()), "latest drop");
             });
@@ -63,18 +67,23 @@ impl App {
                     }
                 });
             ui.checkbox(&mut self.inv_group, "Group by game");
+            if !s.new_rewards.is_empty() {
+                ui.checkbox(&mut self.inv_new_only, format!("New only ({})", s.new_rewards.len()));
+            } else {
+                self.inv_new_only = false;
+            }
             let unknown = s.owned.iter().filter(|r| r.game.is_empty()).count();
             if unknown > 0 && ui.button("Backfill game names").on_hover_text(format!("{unknown} rewards have no game. Matches them against every campaign we know of.")).clicked() {
                 let _ = self.tx.send(crate::miner::Cmd::Backfill);
             }
         });
         if !s.backfill_note.is_empty() {
-            ui.label(RichText::new(&s.backfill_note).small().color(DIM));
+            ui.label(RichText::new(&s.backfill_note).small().color(pal().dim));
         }
         // date range on its own row so the pills have room
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-            ui.add_sized([46.0, 24.0], egui::Label::new(RichText::new("Earned").small().color(DIM)));
+            ui.add_sized([46.0, 24.0], egui::Label::new(RichText::new("Earned").small().color(pal().dim)));
             for (f, label) in [(DateRange::All, "Any time"), (DateRange::Days30, "Last 30 days"), (DateRange::Days90, "Last 90 days"), (DateRange::Year, "Last year")] {
                 if pill(ui, label, self.inv_range == f) {
                     self.inv_range = f;
@@ -92,27 +101,28 @@ impl App {
                 g => r.game == g,
             })
             .filter(|r| cutoff.is_none_or(|c| r.last.is_some_and(|t| t >= c)))
+            .filter(|r| !self.inv_new_only || s.new_rewards.contains(&stats::reward_key(r)))
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
-            ui.add(egui::Label::new(RichText::new(format!("{} of {} rewards", shown.len(), s.owned.len())).small().color(DIM)).wrap_mode(egui::TextWrapMode::Extend));
+            ui.add(egui::Label::new(RichText::new(format!("{} of {} rewards", shown.len(), s.owned.len())).small().color(pal().dim)).wrap_mode(egui::TextWrapMode::Extend));
             if ui.button("Export CSV").on_hover_text("Saves the rewards listed below in the data folder").clicked() {
-                self.export("csv", stats::inventory_csv(&shown));
+                self.export("inventory", "csv", stats::inventory_csv(&shown, &s.history));
             }
             if ui.button("Export JSON").on_hover_text("Saves the rewards listed below in the data folder").clicked() {
-                self.export("json", stats::inventory_json(&shown));
+                self.export("inventory", "json", stats::inventory_json(&shown, &s.history));
             }
         });
         if !self.note.is_empty() {
-            ui.label(RichText::new(&self.note).small().color(GREEN));
+            ui.label(RichText::new(&self.note).small().color(pal().green));
         }
         if shown.is_empty() {
-            ui.label(RichText::new("No reward matches these filters.").color(DIM));
+            ui.label(RichText::new("No reward matches these filters.").color(pal().dim));
             return;
         }
         if !self.inv_group {
             for r in &shown {
-                self.reward_row(ui, r);
+                self.reward_row(ui, r, s.new_rewards.contains(&stats::reward_key(r)));
             }
             return;
         }
@@ -132,21 +142,22 @@ impl App {
             let name = if g.is_empty() { NO_GAME } else { g };
             let count: u32 = items.iter().map(|r| r.count).sum();
             let title = format!("{name}  ({} reward{}, {count} total)", items.len(), if items.len() == 1 { "" } else { "s" });
-            egui::CollapsingHeader::new(RichText::new(title).strong().color(PURPLE_SOFT))
+            egui::CollapsingHeader::new(RichText::new(title).strong().color(pal().accent_soft))
                 .id_salt(("inv", name, open))
                 .default_open(open)
                 .show(ui, |ui| {
                     for r in items {
-                        self.reward_row(ui, r);
+                        self.reward_row(ui, r, s.new_rewards.contains(&stats::reward_key(r)));
                     }
                 });
         }
     }
 
     /// One reward row with a fixed height, so only the visible rows are drawn (and only their pictures fetched).
-    fn reward_row(&mut self, ui: &mut egui::Ui, r: &OwnedReward) {
+    fn reward_row(&mut self, ui: &mut egui::Ui, r: &OwnedReward, is_new: bool) {
         let w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, ROW), egui::Sense::hover());
+        let row = ROW.max(32.0 * crate::theme::scale() + 36.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row), egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
@@ -158,14 +169,19 @@ impl App {
                     }
                     let name = if r.count > 1 { format!("{}  x{}", r.name, r.count) } else { r.name.clone() };
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(name).strong().color(PURPLE_SOFT));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&name).strong().color(pal().accent_soft)).on_hover_text(&name);
+                            if is_new {
+                                ui.label(RichText::new("NEW").small().strong().color(pal().green)).on_hover_text("Added since the previous sync");
+                            }
+                        });
                         if !r.game.is_empty() {
-                            ui.label(RichText::new(&r.game).small().color(DIM));
+                            ui.label(RichText::new(&r.game).small().color(pal().dim));
                         }
                     });
                     right(ui, |ui| {
                         if let Some(t) = r.last {
-                            ui.label(RichText::new(t.with_timezone(&chrono::Local).format("%b %-d, %Y").to_string()).small().monospace().color(DIM));
+                            ui.label(RichText::new(t.with_timezone(&chrono::Local).format("%b %-d, %Y").to_string()).small().monospace().color(pal().dim));
                         }
                     });
                 });
@@ -173,8 +189,8 @@ impl App {
         });
     }
 
-    fn export(&mut self, ext: &str, body: String) {
-        let name = format!("inventory-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M"));
+    pub(crate) fn export(&mut self, what: &str, ext: &str, body: String) {
+        let name = format!("{what}-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M"));
         let path = crate::store::dir().join(&name);
         match std::fs::write(&path, body) {
             Ok(()) => {

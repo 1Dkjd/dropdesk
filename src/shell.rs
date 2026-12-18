@@ -59,16 +59,33 @@ pub fn on_battery() -> bool {
     unsafe { GetSystemPowerStatus(&mut st) != 0 && st[0] == 0 }
 }
 
-/// A Windows toast notification. Runs PowerShell hidden (only when something happens), text goes through
-/// environment variables so it needs no quoting.
-pub fn toast(title: &str, body: &str) {
-    const SCRIPT: &str = "[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];        [void][Windows.UI.Notifications.ToastNotification,Windows.UI.Notifications,ContentType=WindowsRuntime];        $x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);        $t=$x.GetElementsByTagName('text');        [void]$t.Item(0).AppendChild($x.CreateTextNode($env:TL_TITLE));        [void]$t.Item(1).AppendChild($x.CreateTextNode($env:TL_BODY));        $n=[Windows.UI.Notifications.ToastNotification]::new($x);        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($n)";
-    let (title, body) = (title.to_string(), body.to_string());
+/// App icon for toasts, written to the data folder so Windows can read it.
+const TOAST_ICON: &[u8] = include_bytes!("../assets/icon-256.png");
+
+/// Registers DropDesk as its own notification sender (name and icon in the toast header, instead of "Windows
+/// PowerShell"), downloads the picture to a local file, and shows a Windows toast. Runs PowerShell hidden, only
+/// when something happens; everything goes through environment variables so nothing needs quoting.
+///
+/// `body` is the bold second line, `extra` the small grey line at the bottom, `image` an https picture shown
+/// beside the text (the app icon when empty or when the download fails).
+pub fn toast_rich(title: &str, body: &str, extra: &str, image: &str) {
+    const SCRIPT: &str = r#"$ErrorActionPreference='Stop'; $id='DropDesk.Miner'; $k='HKCU:\Software\Classes\AppUserModelId\'+$id; if(-not(Test-Path $k)){New-Item $k -Force|Out-Null}; New-ItemProperty $k -Name DisplayName -Value 'DropDesk' -Force|Out-Null; New-ItemProperty $k -Name IconUri -Value $env:TL_ICON -Force|Out-Null; New-ItemProperty $k -Name IconBackgroundColor -Value 'FF18181C' -Force|Out-Null; $img=''; if($env:TL_IMG){try{$h=[BitConverter]::ToString([Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($env:TL_IMG))).Replace('-','');$f=Join-Path $env:TL_CACHE ($h+'.png');if(-not(Test-Path $f)){Invoke-WebRequest -Uri $env:TL_IMG -OutFile $f -TimeoutSec 6 -UseBasicParsing};$img=$f}catch{}}; if(-not $img){$img=$env:TL_ICON}; $e={param($s)[Security.SecurityElement]::Escape($s)}; $xml='<toast><visual><binding template="ToastGeneric"><image placement="appLogoOverride" src="'+(& $e $img)+'"/><text>'+(& $e $env:TL_TITLE)+'</text><text>'+(& $e $env:TL_BODY)+'</text>'; if($env:TL_EXTRA){$xml+='<text placement="attribution">'+(& $e $env:TL_EXTRA)+'</text>'}; $xml+='</binding></visual></toast>'; [void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]; [void][Windows.UI.Notifications.ToastNotification,Windows.UI.Notifications,ContentType=WindowsRuntime]; [void][Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime]; $d=New-Object Windows.Data.Xml.Dom.XmlDocument; $d.LoadXml($xml); $n=[Windows.UI.Notifications.ToastNotification]::new($d); [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show($n)"#;
+    let dir = crate::store::dir().join("toast");
+    let _ = std::fs::create_dir_all(&dir);
+    let icon = dir.join("icon.png");
+    if std::fs::metadata(&icon).map(|m| m.len() != TOAST_ICON.len() as u64).unwrap_or(true) {
+        let _ = std::fs::write(&icon, TOAST_ICON);
+    }
+    let (title, body, extra, image) = (title.to_string(), body.to_string(), extra.to_string(), image.to_string());
     std::thread::spawn(move || {
         let r = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
             .env("TL_TITLE", &title)
             .env("TL_BODY", &body)
+            .env("TL_EXTRA", &extra)
+            .env("TL_IMG", &image)
+            .env("TL_ICON", &icon)
+            .env("TL_CACHE", &dir)
             .creation_flags(NO_WINDOW)
             .output();
         match r {
@@ -77,6 +94,11 @@ pub fn toast(title: &str, body: &str) {
             Err(e) => crate::dlog!("toast failed: {e}"),
         }
     });
+}
+
+/// A plain toast: title and one line of text.
+pub fn toast(title: &str, body: &str) {
+    toast_rich(title, body, "", "");
 }
 
 fn wide(s: &str) -> Vec<u16> {

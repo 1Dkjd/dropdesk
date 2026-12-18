@@ -8,7 +8,8 @@ use crate::gql::{self, Error, Gql};
 use crate::http::Http;
 use crate::model::{self, Campaign, LiveChannel, Time, TimedDrop};
 use crate::state::*;
-use crate::store::{self, HISTORY_MAX, HistoryEntry, Session, Settings};
+use crate::stats;
+use crate::store::{self, HISTORY_MAX, HistoryEntry, OwnedSnapshot, Session, Settings};
 use crate::watch::Watcher;
 use crate::rules::{self, Snooze, Verdict};
 use chrono::{Timelike, Utc};
@@ -60,8 +61,6 @@ const ALLOW_MAX: usize = 800;
 const NO_LIVE_FOR: Duration = Duration::from_secs(180);
 const BAD_CHANNEL_FOR: Duration = Duration::from_secs(600);
 const LINK_TTL: Duration = Duration::from_secs(1800);
-/// Minutes of successful playback without any progress before a campaign is set aside.
-const STALL: Duration = Duration::from_secs(8 * 60);
 const STALL_SKIP: Duration = Duration::from_secs(3600);
 
 struct Target {
@@ -113,6 +112,14 @@ pub struct Miner {
     forced: Option<String>,
     /// Campaigns already announced on the webhook as ending soon.
     hooked: HashSet<String>,
+    /// When each kind of webhook alert last went out ("claim", "expiring", "auth").
+    alert_at: HashMap<&'static str, Instant>,
+    /// Why the channel last changed, for the Mining card.
+    last_switch: String,
+    watch_secs: u64,
+    session_claimed: u32,
+    session_set_aside: u32,
+    last_session_text: String,
     last_update_check: Option<Instant>,
     found_update: Option<UpdateInfo>,
     installed_version: Option<String>,
@@ -154,6 +161,12 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, ctx: eframe::egui::Context, settings: S
                 paused_until: None,
                 forced: None,
                 hooked: HashSet::new(),
+                alert_at: HashMap::new(),
+                last_switch: String::new(),
+                watch_secs: 0,
+                session_claimed: 0,
+                session_set_aside: 0,
+                last_session_text: String::new(),
                 last_update_check: None,
                 found_update: None,
                 installed_version: None,
@@ -202,7 +215,28 @@ impl Miner {
         self.ctx.request_repaint();
     }
 
-    /// Phone alert through the webhook, when one is set. The address is never logged.
+    /// Like `alert`, but at most one of this `kind` per `cool_min` minutes. Returns whether it went out.
+    fn alert_kind(&mut self, kind: &'static str, on: bool, cool_min: u32, text: String) -> bool {
+        if !on || !self.settings.webhook_ready() || !rules::cooldown_over(self.alert_at.get(kind).map(|t| t.elapsed()), cool_min) {
+            return false;
+        }
+        self.alert_at.insert(kind, Instant::now());
+        self.alert(true, text);
+        true
+    }
+
+    /// Writes the session line for the next start, and the session numbers for the UI, when they changed.
+    fn publish_session(&mut self) {
+        let text = stats::session_summary(self.session_claimed, self.watch_secs, self.session_set_aside, self.settings.skip_campaigns.len());
+        let info = SessionInfo { claimed: self.session_claimed, watch_secs: self.watch_secs, set_aside: self.session_set_aside };
+        if text != self.last_session_text {
+            let _ = std::fs::write(store::dir().join("last_session.txt"), &text);
+            self.last_session_text = text;
+        }
+        self.ui(|s| s.session = info);
+    }
+
+    /// Webhook alert and Windows-toast-free: phone alert through the webhook, when one is set. The address is never logged.
     fn alert(&self, on: bool, text: String) {
         if !on || !self.settings.webhook_ready() {
             return;
@@ -308,6 +342,7 @@ impl Miner {
                 self.blocked.clear();
                 self.no_live.clear();
                 self.bad_channels.clear();
+                self.sync_blocked_channels();
                 self.last_refresh = None;
                 self.replan = true;
                 self.log(Level::Info, "Cache cleared, syncing");
@@ -316,6 +351,11 @@ impl Miner {
                 self.paused = p;
                 self.paused_until = None;
                 self.log(Level::Info, if p { "Paused" } else { "Resumed" });
+                if p && (self.session_claimed > 0 || self.watch_secs > 0) {
+                    let t = stats::session_summary(self.session_claimed, self.watch_secs, self.session_set_aside, self.settings.skip_campaigns.len());
+                    self.log(Level::Info, format!("Session so far: {t}"));
+                }
+                self.publish_session();
                 if p {
                     self.target = None;
                     self.ui(|s| {
@@ -339,6 +379,15 @@ impl Miner {
                 let settings = &self.settings;
                 self.blocked.retain(|_, b| b.reason != STOP_REASON || settings.rule_for(&b.game).stop_after_drop);
                 self.publish_skipped();
+                self.sync_blocked_channels();
+                let blocked_now = self.target.as_ref().filter(|t| self.settings.blocked_channels.iter().any(|b| b.eq_ignore_ascii_case(&t.channel.login))).map(|t| t.channel.login.clone());
+                if let Some(login) = blocked_now {
+                    self.watcher.forget(&login);
+                    self.last_switch = format!("{login} blocked by you ({})", chrono::Local::now().format("%-I:%M %p"));
+                    self.log(Level::Info, format!("{login} is blocked, looking for another channel"));
+                    self.target = None;
+                }
+                self.publish_session();
                 if self.awaiting_claim_tries == 0 {
                     self.next_refresh_in = self.settings.refresh_every();
                 }
@@ -453,7 +502,7 @@ impl Miner {
     fn fail(&mut self, e: Error) -> Duration {
         match e {
             Error::Auth => {
-                self.alert(self.settings.hook_auth, "DropDesk: your Twitch login expired, so mining has stopped. Open the app and log in again.".into());
+                self.alert_kind("auth", self.settings.hook_auth, self.settings.hook_auth_cooldown, "DropDesk: your Twitch login expired, so mining has stopped. Open the app and log in again.".into());
                 self.sign_out("Twitch rejected the login. Log in again.");
                 self.ui(|s| s.auth_expired = true);
                 Duration::from_secs(3600)
@@ -510,11 +559,13 @@ impl Miner {
         let ok = self.watcher.send(self.gql.as_mut().expect("signed in"), &ch);
         if ok {
             t.failures = 0;
+            self.watch_secs += PLAY_INTERVAL;
         } else {
             t.failures += 1;
             if t.failures >= 3 {
                 self.bad_channels.insert(ch.login.clone(), Instant::now() + BAD_CHANNEL_FOR);
                 self.watcher.forget(&ch.login);
+                self.last_switch = format!("{} stopped playing ({})", ch.login, chrono::Local::now().format("%-I:%M %p"));
                 self.log(Level::Warn, format!("{} stopped playing. Looking for another channel.", ch.login));
                 self.ui(|s| {
                     s.phase = Phase::Idle;
@@ -548,13 +599,8 @@ impl Miner {
                 }
                 Ok(Progress::Stalled) => {
                     self.forced = None;
-                    self.block(
-                        &t.campaign_id,
-                        &t.game,
-                        &t.campaign,
-                        "No progress after 8 minutes of watching. Is your account linked to this game?",
-                        STALL_SKIP,
-                    );
+                    let why = format!("No progress after {} minutes of watching. Is your account linked to this game?", self.settings.stall_minutes.clamp(3, 60));
+                    self.block(&t.campaign_id, &t.game, &t.campaign, &why, STALL_SKIP);
                     self.replan = true;
                     return Duration::from_secs(1);
                 }
@@ -600,6 +646,11 @@ impl Miner {
             Verdict::WrongGame(g) => format!("is now in {g}"),
         };
         let old = t.channel.login.clone();
+        self.last_switch = format!(
+            "{old} {} ({})",
+            if why == "went offline" { "went offline".to_string() } else { format!("left the drop category, {why}") },
+            chrono::Local::now().format("%-I:%M %p")
+        );
         self.bad_channels.insert(old.clone(), Instant::now() + BAD_CHANNEL_FOR);
         self.watcher.forget(&old);
         self.log(Level::Warn, format!("{old} {why}. Looking for another channel for {}.", t.game));
@@ -639,13 +690,54 @@ impl Miner {
         if t.required > 0 && t.minutes >= t.required {
             return Ok(Progress::Done);
         }
-        if t.last_change.elapsed() >= STALL {
+        if t.last_change.elapsed() >= Duration::from_secs(self.settings.stall_minutes.clamp(3, 60) as u64 * 60) {
             return Ok(Progress::Stalled);
         }
         Ok(Progress::Going)
     }
 
     // ------------------------------------------------------------ campaigns
+
+    /// Compares the inventory with the one at the last sync: what is new gets a badge, and a reward we never
+    /// claimed ourselves is recorded in the history as claimed outside DropDesk.
+    fn note_new_rewards(&mut self, owned: &[OwnedReward], now: Time) {
+        let snap: OwnedSnapshot = store::load("owned_snapshot.json").unwrap_or_default();
+        let fresh = stats::new_since(&snap.counts, owned);
+        if !fresh.is_empty() {
+            let mut keys = HashSet::new();
+            let mut added = false;
+            for (i, n) in fresh {
+                let r = &owned[i];
+                keys.insert(stats::reward_key(r));
+                let ours = stats::app_claims_since(&self.history, &r.name, snap.at);
+                for _ in 0..n.saturating_sub(ours) {
+                    self.history.insert(0, HistoryEntry {
+                        at: r.last.unwrap_or(now),
+                        game: r.game.clone(),
+                        campaign: r.campaign.clone(),
+                        drop_name: r.name.clone(),
+                        rewards: r.name.clone(),
+                        image: r.image.clone(),
+                        minutes: 0,
+                        drop_id: r.drop_id.clone(),
+                        source: store::SRC_TWITCH.into(),
+                    });
+                    added = true;
+                }
+            }
+            if added {
+                self.history.sort_by(|a, b| b.at.cmp(&a.at));
+                self.history.truncate(HISTORY_MAX);
+                store::save("history.json", &self.history);
+                let h = self.history.clone();
+                self.ui(|s| s.history = h);
+            }
+            let keys = std::sync::Arc::new(keys);
+            self.ui(|s| s.new_rewards = keys);
+        }
+        let counts: HashMap<String, u32> = owned.iter().map(|r| (stats::reward_key(r), r.count)).collect();
+        store::save("owned_snapshot.json", &OwnedSnapshot { at: now, counts });
+    }
 
     fn refresh(&mut self, now: Time) -> Result<(), Error> {
         crate::dlog!("refresh: start");
@@ -683,6 +775,19 @@ impl Miner {
                 r.key = format!("{} {}", r.name.to_lowercase(), g.to_lowercase());
             }
         }
+        // which campaign and drop a reward came from, by its picture
+        let by_reward: HashMap<&str, (&str, &str)> = self.campaigns.iter()
+            .flat_map(|c| c.drops.iter().flat_map(move |d| d.rewards.iter().map(move |r| (r.image.as_str(), (c.name.as_str(), d.id.as_str())))))
+            .filter(|(i, _)| !i.is_empty())
+            .collect();
+        for r in &mut owned {
+            if let Some((c, d)) = by_reward.get(r.image.as_str()) {
+                r.campaign = c.to_string();
+                r.drop_id = d.to_string();
+            }
+        }
+        drop(by_reward);
+        self.note_new_rewards(&owned, now);
         crate::dlog!("refresh: {} owned rewards, {} with a known game", owned.len(), owned.iter().filter(|r| !r.game.is_empty()).count());
         let owned = std::sync::Arc::new(owned);
         self.ui(|s| s.owned = owned);
@@ -735,6 +840,7 @@ impl Miner {
             .iter()
             .filter(|c| c.active(now))
             .map(|c| CampaignInfo {
+                id: c.id.clone(),
                 game: c.game.name.clone(),
                 name: c.name.clone(),
                 starts: c.starts,
@@ -797,9 +903,11 @@ impl Miner {
                 "ELIGIBLE_FOR_ALL" => {
                     self.claimed_ids.insert(id);
                     self.log(Level::Claim, format!("Claimed {} ({})", d.reward_names(), game));
-                    self.alert(self.settings.hook_claim, format!("DropDesk: claimed {} ({})", d.reward_names(), game));
+                    self.session_claimed += 1;
+                    self.alert_kind("claim", self.settings.hook_claim, self.settings.hook_claim_cooldown, format!("DropDesk: claimed {} ({})", d.reward_names(), game));
                     if self.settings.notify_claim {
-                        crate::shell::toast("Drop claimed", &format!("{} ({})", d.reward_names(), game));
+                        let pic = d.rewards.first().map(|r| r.image.as_str()).unwrap_or("");
+                        crate::shell::toast_rich("Drop claimed", &d.reward_names(), &format!("{game} · {campaign}"), pic);
                     }
                     self.add_history(HistoryEntry {
                         at: Utc::now(),
@@ -809,7 +917,10 @@ impl Miner {
                         rewards: d.reward_names(),
                         image: d.rewards.first().map(|r| r.image.clone()).unwrap_or_default(),
                         minutes: d.required,
+                        drop_id: d.id.clone(),
+                        source: store::SRC_APP.into(),
                     });
+                    self.publish_session();
                 }
                 "DROP_INSTANCE_ALREADY_CLAIMED" => {
                     self.claimed_ids.insert(id);
@@ -841,7 +952,21 @@ impl Miner {
         self.blocked.keys().cloned().collect()
     }
 
+    /// Channels the user blocked stay in `bad_channels` for good (a very late expiry); unblocked ones leave.
+    fn sync_blocked_channels(&mut self) {
+        let keep: HashSet<String> = self.settings.blocked_channels.iter().map(|c| c.to_lowercase()).collect();
+        let permanent = Instant::now() + Duration::from_secs(100 * 86400);
+        self.bad_channels.retain(|k, t| *t < permanent || keep.contains(k));
+        let far = Instant::now() + Duration::from_secs(365 * 86400);
+        for k in keep {
+            self.bad_channels.insert(k, far);
+        }
+    }
+
     fn block(&mut self, id: &str, game: &str, campaign: &str, reason: &str, secs: Duration) {
+        if reason != STOP_REASON {
+            self.session_set_aside += 1;
+        }
         let link_url = if reason == STOP_REASON { String::new() } else { self.campaigns.iter().find(|c| c.id == id).map(|c| c.link_url.clone()).unwrap_or_default() };
         self.blocked.insert(
             id.to_string(),
@@ -877,6 +1002,7 @@ impl Miner {
     }
 
     fn plan(&mut self, now: Time) -> Result<(), Error> {
+        self.sync_blocked_channels();
         let blocked = self.blocked_now();
         self.publish_skipped();
         let hour = chrono::Local::now().hour();
@@ -1083,10 +1209,17 @@ impl Miner {
             .into_iter()
             .map(|c| (c.id.clone(), format!("DropDesk: {} ({}) ends in {}", c.name, c.game.name, crate::ui::ends_in(c.ends).trim_end_matches(" left"))))
             .collect();
-        for (id, text) in due {
-            self.hooked.insert(id);
-            self.alert(true, text);
+        if due.is_empty() || !rules::cooldown_over(self.alert_at.get("expiring").map(|t| t.elapsed()), self.settings.hook_expiring_cooldown) {
+            return; // not yet: they stay due and go out once the wait is over, in one message
         }
+        let text = if due.len() == 1 {
+            due[0].1.clone()
+        } else {
+            let lines: Vec<String> = due.iter().map(|(_, t)| t.trim_start_matches("DropDesk: ").to_string()).collect();
+            format!("DropDesk: {} campaigns end soon: {}", due.len(), lines.join("; "))
+        };
+        self.hooked.extend(due.into_iter().map(|(id, _)| id));
+        self.alert_kind("expiring", true, 0, text);
     }
 
     /// One click: give rewards with an unknown game the game of any campaign (past ones included) that
@@ -1269,8 +1402,12 @@ impl Miner {
             channel: t.channel.login.clone(),
             minutes: t.minutes,
             required: t.required,
+            viewers: t.channel.viewers,
+            since: t.channel.started,
+            switch_note: self.last_switch.clone(),
         };
         let msg = format!("Watching {}", t.channel.login);
+        let session = SessionInfo { claimed: self.session_claimed, watch_secs: self.watch_secs, set_aside: self.session_set_aside };
         if self.last_logged.borrow().as_deref() != Some(t.channel.login.as_str()) {
             *self.last_logged.borrow_mut() = Some(t.channel.login.clone());
             self.log(Level::Info, format!("Watching {} for {}", t.channel.login, n.game));
@@ -1280,6 +1417,7 @@ impl Miner {
             s.phase = Phase::Mining;
             s.now = Some(n);
             s.message = msg;
+            s.session = session;
         });
     }
 }

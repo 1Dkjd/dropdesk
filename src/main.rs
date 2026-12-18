@@ -16,6 +16,7 @@ mod shell;
 mod state;
 mod stats;
 mod store;
+mod theme;
 mod ui;
 mod ui_games;
 mod ui_inv;
