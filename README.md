@@ -29,6 +29,10 @@ Everything lives in `%APPDATA%\DropDesk`: `session.json` (login token, keep priv
 - Campaigns come from a public catalogue (twitch-drops-api.sunkwi.com) merged with your Inventory,
   because Twitch hides the campaign list from the TV client the login uses.
 
+## Updates
+
+DropDesk checks GitHub Releases once a day. A newer `dropdesk.exe` is downloaded, checked against its SHA-256 and swapped in; it starts running the next time DropDesk is restarted (Settings has a Restart now button). Both the daily check and the automatic install can be switched off in Settings.
+
 ## Licence
 
 MIT, see LICENSE.
